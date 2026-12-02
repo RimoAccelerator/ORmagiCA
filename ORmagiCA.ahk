@@ -872,12 +872,13 @@ ProcessOrcaOutputFile(orcaFile, filePath, fileName)
         if FileExist(generatedLog) {
             ; 交给 GaussView 前把 route 行里的 "/" 转义为 "?"，GV 才不至于拆分基组关键字
             ; (例如 def2/j -> def2?j)。原始 orca2gaussian 产物仍保留 "/"。
-            EscGvRoute(generatedLog)
+            ; 转义失败不应弹出阻塞式错误(仍可正常打开日志)，只记录到调试文件。
+            try EscGvRoute(generatedLog)
+            catch as e
+                try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") . " EscGvRoute failed: " . e.Message . "`n", A_Temp . "\ORmagiCA_dbg.txt")
             OpenWithGaussView(generatedLog)
-            try {
-                Sleep(500)
-                FileDelete(generatedLog)
-            }
+            ; 大文件 GV 读取较慢，必须等加载完成后再删，否则会报 "Error"/"Loading of File Failed"
+            DeleteLogWhenGaussViewLoaded(generatedLog)
             return
         }
         MsgBox("orca2gaussian failed to generate a converted file.", "Error", "Icon!")
@@ -935,12 +936,8 @@ ProcessOrcaOutputFile(orcaFile, filePath, fileName)
         ; Open file with GaussView
         OpenWithGaussView(fakeLogFile)
         
-        ; Delete temporary file (if permissions allow)
-        try
-        {
-            Sleep(500)  ; Give GaussView time to open the file
-            FileDelete(fakeLogFile)
-        }
+        ; 等 GV 加载完再删除临时 log（超时则保留，不报错）
+        DeleteLogWhenGaussViewLoaded(fakeLogFile)
     }
     else
     {
@@ -1411,6 +1408,24 @@ OpenWithGaussView(filePath)
     }
 }
 
+; 等待 GaussView 真正加载完文件后再删除临时 .log。
+; GV 主窗口标题形如 "G1:M48:V1 - <文件名> (...)"，加载完成后才出现；
+; 若超时(约 60 秒)仍检测不到，则保留文件，绝不提前删除(否则大文件会报 Error)。
+DeleteLogWhenGaussViewLoaded(filePath, tries := 0)
+{
+    if !FileExist(filePath)
+        return
+    SplitPath(filePath, &name)
+    if (name != "" && WinExist(name))
+    {
+        ; 再稍等片刻确保 GV 已释放文件句柄
+        SetTimer(() => (FileExist(filePath) ? FileDelete(filePath) : ""), -1500)
+        return
+    }
+    if (tries < 60)
+        SetTimer(DeleteLogWhenGaussViewLoaded.Bind(filePath, tries + 1), -1000)
+}
+
 ; 在把 .log 交给 GaussView 前，将 route 行(以 " # " 开头)里辅助基的 "/" 转义为 "?"，
 ; 避免 GV 拆分基组关键字(如 def2/j 显示成 def2 def2-svp j)。保留第一个 "/"(method/basis 分隔)。
 EscGvRoute(logFile)
@@ -1421,13 +1436,26 @@ EscGvRoute(logFile)
     out := []
     For idx, line in lines {
         if (SubStr(line, 1, 3) = " # ") {
-            ; 按 "/" 分段：method/basis 间的第一个 "/" 保留，其后辅助基的 "/" 改为 "?"
-            segments := StrSplit(line, "/")
-            newLine := segments[1] . "/" . segments[2]
-            s := 2
-            While (++s <= segments.Length)
-                newLine .= "?" . segments[s]
-            line := newLine
+            ; route 正文(去掉 " # " 前缀)
+            body := SubStr(line, 4)
+            if (InStr(body, "/")) {
+                ; 第一个 token 是否含 "/" 决定这是否是 method/basis 分隔符。
+                ; 形如 "func/basis ..." 时保留该 "/"；否则(如仅有基组 "def2-svp def2/j")
+                ; 没有 method/basis 分隔符，所有 "/" 都应转义，避免 GV 误拆关键字。
+                firstEnd := InStr(body, " ")
+                firstTok := (firstEnd ? SubStr(body, 1, firstEnd - 1) : body)
+                if (InStr(firstTok, "/")) {
+                    segments := StrSplit(body, "/")
+                    newBody := segments[1] . "/" . segments[2]
+                    s := 2
+                    While (++s <= segments.Length)
+                        newBody .= "?" . segments[s]
+                } else {
+                    newBody := StrReplace(body, "/", "?")
+                }
+                line := " # " . newBody
+            }
+            ; 不含 "/" 的 route 无需转义，原样保留(避免越界取 segments[2])
         }
         out.Push(line)
     }
