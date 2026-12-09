@@ -97,6 +97,18 @@ def atom_num(sym: str) -> int:
     return ATOM_NUM.get(s, 0)
 
 
+# 原子序数 -> 元素符号 (用于坐标为原子序数的文件)
+SYM_BY_Z = {v: k.capitalize() for k, v in ATOM_NUM.items()}
+
+
+def norm_sym(label: str) -> str:
+    """规范元素符号；若标签是原子序数(如 47)则转成对应符号(Ag)。"""
+    s = label.strip()
+    if s.isdigit():
+        return SYM_BY_Z.get(int(s), s)
+    return s
+
+
 def mass_of(sym: str) -> float:
     s = sym.strip().upper()
     return ATOM_MASS.get(s, 12.011)
@@ -394,11 +406,12 @@ def parse_orca(path: str) -> Run:
                 if tl == "" or tl.startswith("--"):
                     break
                 mm = re.match(
-                    r"^([A-Za-z]{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", tl)
+                    r"^([A-Za-z]{1,3}|\d{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", tl)
                 if mm:
+                    lab = norm_sym(mm.group(1))
                     g.natoms += 1
-                    g.syms.append(mm.group(1))
-                    g.nums.append(atom_num(mm.group(1)))
+                    g.syms.append(lab)
+                    g.nums.append(atom_num(lab))
                 j += 1
 
         # ---- 新优化帧 ----
@@ -446,9 +459,9 @@ def parse_orca(path: str) -> Run:
                 if tl == "" or tl.startswith("--"):
                     continue
                 m2 = re.match(
-                    r"^([A-Za-z]{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", tl)
+                    r"^([A-Za-z]{1,3}|\d{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", tl)
                 if m2:
-                    fr.geom.append([m2.group(1),
+                    fr.geom.append([norm_sym(m2.group(1)),
                                     float(m2.group(2)),
                                     float(m2.group(3)),
                                     float(m2.group(4))])
@@ -896,9 +909,13 @@ def write_log(out_file, src_file, frames):
         write_orientation(o, f.geom, True)
         write_orientation(o, f.geom)
         en = f.etot if (g.isTD and f.etot != "") else f.energy
-        meth = "UKS" if g.mult > 1 else "RKS"
-        o.append(" SCF Done:  E(" + meth + ") =  " + f"{float(en):.10f}"
-                 + "     A.U. after    1 cycles")
+        if en != "":
+            meth = "UKS" if g.mult > 1 else "RKS"
+            o.append(" SCF Done:  E(" + meth + ") =  " + f"{float(en):.10f}"
+                     + "     A.U. after    1 cycles")
+        else:
+            # 输出被截断/SCF 未收敛时可能没有任何能量行；仍输出几何供 GaussView 查看
+            dbg("WARN: frame " + str(fi) + " has no energy (incomplete output?)")
 
         if getattr(f, "mulC", None) and f.mulC:
             write_charges(o, f.mulC, f.mulS, f.hasMulSpin)

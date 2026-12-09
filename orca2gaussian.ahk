@@ -216,10 +216,10 @@ ParseORCA(path) {
                 tl := Trim(lines[j])
                 if (tl = "" || SubStr(tl, 1, 2) = "--")
                     break
-                if RegExMatch(tl, "^([A-Za-z]{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", &m) {
+                if RegExMatch(tl, "^([A-Za-z]{1,3}|\d{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", &m) {
                     g.natoms++
-                    g.syms.Push(m[1])
-                    g.nums.Push(AtomNum(m[1]))
+                    g.syms.Push(NormSym(m[1]))
+                    g.nums.Push(AtomNum(NormSym(m[1])))
                 }
                 j++
             }
@@ -271,8 +271,8 @@ ParseORCA(path) {
                 tl := Trim(lines[j])
                 if (tl = "" || SubStr(tl, 1, 2) = "--")
                     continue
-                if RegExMatch(tl, "^([A-Za-z]{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", &m2)
-                    fr.geom.Push([m2[1], m2[2]+0, m2[3]+0, m2[4]+0]), cnt++
+                if RegExMatch(tl, "^([A-Za-z]{1,3}|\d{1,3})\s+(-?[\d\.]+)\s+(-?[\d\.]+)\s+(-?[\d\.]+)$", &m2)
+                    fr.geom.Push([NormSym(m2[1]), m2[2]+0, m2[3]+0, m2[4]+0]), cnt++
                 else if (cnt > 0)
                     break
             }
@@ -544,6 +544,17 @@ AtomNum(sym) {
     return tbl.Has(StrUpper(Trim(sym))) ? tbl[StrUpper(Trim(sym))] : 0
 }
 
+; 原子序数 -> 元素符号 (用于坐标为原子序数的文件)
+Z2Sym(z) {
+    static syms := StrSplit("H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu", " ")
+    zz := Integer(z)
+    return (zz >= 1 && zz <= syms.Length) ? syms[zz] : ""
+}
+
+NormSym(label) {
+    return RegExMatch(label, "^\d+$") ? Z2Sym(label) : label
+}
+
 ; ---------------------------------------------------------------
 ; 写出调度
 ; ---------------------------------------------------------------
@@ -759,9 +770,14 @@ WriteLog(outFile, srcFile, frames) {
         WriteOrientation(o, f.geom)
         ; 能量: TD 优化用激发态总能量 —— 必须用 G16 规范格式供 GaussView 解析
         en := (g.isTD && f.etot != "") ? f.etot : f.energy
-        meth := (g.mult > 1) ? "UKS" : "RKS"
-        o.Push(" SCF Done:  E(" . meth . ") =  " . Format("{:.10f}", en)
-             . "     A.U. after    1 cycles")
+        if (en != "") {
+            meth := (g.mult > 1) ? "UKS" : "RKS"
+            o.Push(" SCF Done:  E(" . meth . ") =  " . Format("{:.10f}", en)
+                 . "     A.U. after    1 cycles")
+        } else {
+            ; 输出被截断/SCF 未收敛时可能没有任何能量行；仍输出几何供 GaussView 查看
+            Dbg("WARN: frame " . fi . " has no energy (incomplete output?)")
+        }
 
         ; 每帧写出电荷/自旋(G16 pop=always 效果)
         if (f.HasOwnProp("mulC") && f.mulC.Length)
