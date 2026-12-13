@@ -14,6 +14,7 @@ CLI:  python orca2gaussian.py <file.out> [all|last]
 """
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -194,6 +195,14 @@ class Frame:
         self.td = []            # list of TDState
         self.scan_step = scan_step
         self.scan_val = scan_val
+        # IRC 专用 (来自 IRC PATH SUMMARY / 轨迹)
+        self.irc_step = 0
+        self.irc_path = 1
+        self.irc_net = 0.0
+        self.irc_chg = 0.0
+        self.irc_maxg = ""
+        self.irc_rmsg = ""
+        self.is_ts = False
         # per-frame charges (pop=always), only set when ORCA provided them
         self.mulC = None
         self.mulS = None
@@ -214,6 +223,8 @@ class Run:
         self.calc = "SP"
         self.isTS = False
         self.isTD = False
+        self.isIRC = False
+        self.irc_xyz = ""
         self.hasFreq = False
         self.nbasis = 0
         self.frames = []
@@ -258,6 +269,172 @@ FUNC_RE = re.compile(
     r"hf|mp2|ccsd|dlpno|sos-|soss-)", re.I)
 BASIS_RE = re.compile(
     r"^(def2|cc-p|cc-pv|aug-|sto-|6-3|lanl|sarc|dz|tz|qz|svp|tzv|qzv|pc-|ma)", re.I)
+
+
+# ---------------------------------------------------------------------------
+# IRC: 读取 ORCA 全轨迹 xyz + IRC PATH SUMMARY, 组成多帧
+# ---------------------------------------------------------------------------
+def _irc_find_xyz(g: "Run", out_path: str) -> str:
+    """在当前 .out 所在目录查找 ORCA IRC 全轨迹 xyz。"""
+    d = os.path.dirname(os.path.abspath(out_path))
+    base = os.path.splitext(os.path.basename(out_path))[0]
+    cands = []
+    if g.irc_xyz:
+        # ORCA 通常只打印文件名；也兼容打印绝对/相对路径的情况
+        nm = os.path.basename(g.irc_xyz.strip().strip('"'))
+        if nm:
+            cands.append(os.path.join(d, nm))
+    cands.append(os.path.join(d, base + "_IRC_Full_trj.xyz"))
+    cands.append(os.path.join(d, base + "_Full_trj.xyz"))
+    try:
+        for fn in sorted(os.listdir(d)):
+            fl = fn.lower()
+            if fl.endswith(".xyz") and ("full_trj" in fl or ("irc" in fl and "trj" in fl)):
+                cands.append(os.path.join(d, fn))
+    except OSError:
+        pass
+    seen = set()
+    for c in cands:
+        if c in seen:
+            continue
+        seen.add(c)
+        if os.path.isfile(c):
+            return c
+    return ""
+
+
+def _irc_read_xyz(path: str):
+    """读取多帧 xyz；能量从注释行的 'E <value>' 解析(ORCA IRC 轨迹格式)。"""
+    frames = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        xl = fh.read().split("\n")
+    i = 0
+    while i < len(xl):
+        s = xl[i].strip()
+        if s == "" or not s.isdigit():
+            i += 1
+            continue
+        na = int(s)
+        if i + 1 >= len(xl):
+            break
+        comment = xl[i + 1]
+        me = re.search(r"\bE\s+(-?\d+(?:\.\d+)?(?:[EeDd][-+]?\d+)?)", comment)
+        energy = me.group(1).replace("D", "E").replace("d", "e") if me else ""
+        i += 2
+        geom = []
+        for _ in range(na):
+            if i >= len(xl):
+                break
+            parts = xl[i].split()
+            i += 1
+            if len(parts) < 4:
+                continue
+            try:
+                geom.append([norm_sym(parts[0]), float(parts[1]),
+                             float(parts[2]), float(parts[3])])
+            except ValueError:
+                continue
+        if geom:
+            f = Frame()
+            f.geom = geom
+            f.energy = energy
+            frames.append(f)
+    return frames
+
+
+def _irc_parse_summary(lines, n):
+    """解析 ORCA 'IRC PATH SUMMARY' 表 (Step E dE maxG rmsG [<= TS])。"""
+    rows = []
+    for i in range(n):
+        if "IRC PATH SUMMARY" not in lines[i]:
+            continue
+        j = i + 1
+        while j < n and "E(Eh)" not in lines[j]:
+            j += 1
+        j += 1
+        while j < n:
+            m = re.match(
+                r"^\s*(\d+)\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)\s+"
+                r"(-?\d+\.\d+)\s+(-?\d+\.\d+)(.*)$", lines[j])
+            if not m:
+                if lines[j].strip() == "":
+                    j += 1
+                    continue
+                break
+            rows.append({
+                "step": int(m.group(1)),
+                "energy": m.group(2),
+                "de": m.group(3),
+                "maxg": m.group(4),
+                "rmsg": m.group(5),
+                "ts": ("TS" in m.group(6)),
+            })
+            j += 1
+        break
+    return rows
+
+
+def _irc_rmsd(a, b):
+    """两个几何之间的 RMS 距离 (Angstrom)。"""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    s = 0.0
+    for pa, pb in zip(a, b):
+        s += (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2 + (pa[3] - pb[3]) ** 2
+    return math.sqrt(s / len(a))
+
+
+def load_irc_data(g: "Run", out_path: str, lines, n):
+    """用 IRC 全轨迹 xyz 替换帧，并合入 IRC PATH SUMMARY 的能量/梯度。"""
+    rows = _irc_parse_summary(lines, n)
+    xyz = _irc_find_xyz(g, out_path)
+    if not xyz:
+        dbg("WARN: IRC trajectory xyz not found next to " + out_path)
+        g.calc = "SP"
+        return
+    frames = _irc_read_xyz(xyz)
+    if not frames:
+        dbg("WARN: IRC trajectory xyz has no frames: " + xyz)
+        g.calc = "SP"
+        return
+
+    g.irc_xyz = xyz
+    for idx, f in enumerate(frames):
+        f.irc_step = idx + 1
+        if idx < len(rows):
+            r = rows[idx]
+            f.irc_maxg = r["maxg"]
+            f.irc_rmsg = r["rmsg"]
+            f.is_ts = r["ts"] or (abs(float(r["de"])) < 1e-9)
+            if f.energy == "":
+                f.energy = r["energy"]
+
+    # TS 在帧序列中的位置 (ORCA 全轨迹顺序: backward ... TS ... forward)
+    ts_idx = next((i for i, f in enumerate(frames) if f.is_ts), -1)
+    if ts_idx < 0:
+        vals = [(float(f.energy), i) for i, f in enumerate(frames) if f.energy != ""]
+        ts_idx = max(vals)[1] if vals else len(frames) // 2
+
+    # 相邻帧 RMS 位移 => 反应坐标 (TS 处为 0，backward 为负, forward 为正)
+    step = [0.0] * len(frames)
+    for i in range(1, len(frames)):
+        step[i] = _irc_rmsd(frames[i - 1].geom, frames[i].geom)
+    frames[ts_idx].irc_net = 0.0
+    for i in range(ts_idx, 0, -1):
+        frames[i - 1].irc_net = frames[i].irc_net - step[i]
+    for i in range(ts_idx, len(frames) - 1):
+        frames[i + 1].irc_net = frames[i].irc_net + step[i + 1]
+    for i, f in enumerate(frames):
+        f.irc_path = 2 if i < ts_idx else 1
+        f.irc_chg = abs(step[i]) if i > 0 else 0.0
+
+    g.frames = frames
+    g.natoms = len(frames[0].geom)
+    g.syms = [a[0] for a in frames[0].geom]
+    g.nums = [atom_num(s) for s in g.syms]
+    g.calc = "IRC"
+    dbg("IRC frames=" + str(len(frames)) + " xyz=" + os.path.basename(xyz)
+        + " ts_idx=" + str(ts_idx + 1))
 
 
 def parse_orca(path: str) -> Run:
@@ -315,7 +492,10 @@ def parse_orca(path: str) -> Run:
                             g.kw_verbatim.append(tk)
             if re.match(r"^!", t):
                 kw = t.lower()
-                if re.search(r"(^|\s)(scants|scan_ts|scan)(\s|$)", kw):
+                if re.search(r"(^|\s)irc(\s|=|\(|$)", kw):
+                    g.isIRC = True
+                    g.calc = "IRC"
+                elif re.search(r"(^|\s)(scants|scan_ts|scan)(\s|$)", kw):
                     g.calc = "SCAN"
                 elif re.search(r"(^|\s)(optts|tsopt|opt_ts)(\s|$)", kw):
                     g.isTS = True
@@ -392,6 +572,12 @@ def parse_orca(path: str) -> Run:
             mb = re.search(r"utilizes the basis:\s*(\S+)", L)
             if mb:
                 g.basis_from_out = mb.group(1)
+
+        # ---- IRC 全轨迹 xyz 文件名 (ORCA 会写在 .out 里) ----
+        if "Storing full IRC trajectory in" in L:
+            mt = re.search(r"Storing full IRC trajectory in\s+\.*\s*(\S+)", L)
+            if mt:
+                g.irc_xyz = mt.group(1)
 
         # ---- 原子列表(第一次笛卡尔坐标) ----
         if g.natoms == 0 and "CARTESIAN COORDINATES (ANGSTROEM)" in L:
@@ -668,6 +854,11 @@ def parse_orca(path: str) -> Run:
 
     # ---- 解析最后一个 NORMAL MODES 段的位移矩阵 ----
     parse_normal_modes(lines, n, g)
+
+    # ---- IRC: 读取全轨迹 xyz（能量/构型随 .out 一起载入） ----
+    if g.isIRC:
+        load_irc_data(g, path, lines, n)
+
     return g
 
 
@@ -906,6 +1097,16 @@ def write_log(out_file, src_file, frames):
     fi = 0
     for f in frames:
         fi += 1
+        if g.calc == "IRC":
+            # GaussView 解析 IRC 时按"每点两个 banner 块"配对：真实 Gaussian 日志
+            # 每个 IRC 点约出现 2 条 IRC-IRC banner。这里把每帧块输出两份，
+            # GV 才会读取全部构型（只输出一份时它只读到约一半）。
+            fb = []
+            write_irc_frame(fb, f, g, nf)
+            o.extend(fb)
+            o.extend(fb)
+            continue
+
         write_orientation(o, f.geom, True)
         write_orientation(o, f.geom)
         en = f.etot if (g.isTD and f.etot != "") else f.energy
@@ -937,6 +1138,20 @@ def write_log(out_file, src_file, frames):
             if g.calc == "SCAN" and f.scan_val != "" and fi < nf:
                 o.append(" ! Next scan point: " + frames[fi].scan_val)
             o.append("")
+
+    if g.calc == "IRC":
+        o.append(" ----------------------------------------------------------------")
+        o.append("                 SUMMARY OF REACTION PATH FOLLOWING:")
+        o.append(" ----------------------------------------------------------------")
+        o.append("          ENERGY     RX.COORD")
+        for f in frames:
+            if f.energy == "":
+                continue
+            o.append("  %5d  %14.8f  %10.5f%s"
+                     % (f.irc_step, float(f.energy), f.irc_net,
+                        "  <= TS" if f.is_ts else ""))
+        o.append(" ----------------------------------------------------------------")
+        o.append("")
 
     if any_conv and g.calc in ("OPT", "SCAN"):
         o.append(" Optimization completed.")
@@ -1025,6 +1240,51 @@ def write_orientation(o, geom, input_=False):
         z = g.nums[ai - 1] if ai <= len(g.nums) else atom_num(a[0])
         o.append(" " + padl(ai, 6) + padl(z, 11) + padl(0, 12)
                  + padl(f"{float(a[1]):.6f}", 16) + padl(f"{float(a[2]):.6f}", 12)
+                 + padl(f"{float(a[3]):.6f}", 12))
+    o.append(" ---------------------------------------------------------------------")
+
+
+def write_irc_frame(o, f, g, nf):
+    """写出一个 Gaussian 风格 IRC 帧：几何 + 能量 + Pt/Point Number + CURRENT STRUCTURE。"""
+    write_orientation(o, f.geom, True)
+    write_orientation(o, f.geom)
+    en = f.etot if (g.isTD and f.etot != "") else f.energy
+    if en != "":
+        meth = "UKS" if g.mult > 1 else "RKS"
+        o.append(" SCF Done:  E(" + meth + ") =  " + f"{float(en):.10f}"
+                 + "     A.U. after    1 cycles")
+    if f.irc_maxg != "" or f.irc_rmsg != "":
+        o.append(" Cartesian Forces:  Max %s RMS %s"
+                 % (f.irc_maxg if f.irc_maxg != "" else "0.000000",
+                    f.irc_rmsg if f.irc_rmsg != "" else "0.000000"))
+    o.append(" IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC")
+    o.append(" Pt %2d Step number %3d out of a maximum of %3d"
+             % (f.irc_step, f.irc_step, nf))
+    o.append(" Point Number: %3d          Path Number: %3d"
+             % (f.irc_step, f.irc_path))
+    write_current_structure(o, f.geom)
+    o.append(" Optimization completed.")
+    o.append("    -- Optimized point # %3d Found." % f.irc_step)
+    o.append("   CHANGE IN THE REACTION COORDINATE =  %10.5f" % f.irc_chg)
+    o.append("   NET REACTION COORDINATE UP TO THIS POINT =  %10.5f" % f.irc_net)
+    o.append("")
+
+
+def write_current_structure(o, geom):
+    """Gaussian IRC 'CURRENT STRUCTURE' 块 (原子序数坐标), GV 的 IRC 读取会用到。"""
+    g = _GLOBAL_G
+    o.append("                    CURRENT STRUCTURE")
+    o.append("                Cartesian Coordinates (Ang):                ")
+    o.append(" ---------------------------------------------------------------------")
+    o.append(" Center     Atomic                     Coordinates (Angstroms)")
+    o.append(" Number     Number                        X           Y           Z")
+    o.append(" ---------------------------------------------------------------------")
+    ai = 0
+    for a in geom:
+        ai += 1
+        z = g.nums[ai - 1] if ai <= len(g.nums) else atom_num(a[0])
+        o.append(" " + padl(ai, 6) + padl(z, 11) + "               "
+                 + padl(f"{float(a[1]):.6f}", 12) + padl(f"{float(a[2]):.6f}", 12)
                  + padl(f"{float(a[3]):.6f}", 12))
     o.append(" ---------------------------------------------------------------------")
 

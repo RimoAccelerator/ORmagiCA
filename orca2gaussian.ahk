@@ -74,7 +74,8 @@ Main() {
 ParseORCA(path) {
     global g
     g := { natoms:0, syms:[], nums:[], charge:0, mult:1
-         , calc:"SP", isTS:false, isTD:false, hasFreq:false
+         , calc:"SP", isTS:false, isTD:false, isIRC:false, hasFreq:false
+         , ircXyz:""
          , nbasis:0, frames:[], curFrame:0
          , constraints:[], scanDef:"", scanVal:""
          , freqs:[], irInt:[], redMass:[], raman:[], modes:[]
@@ -141,7 +142,9 @@ ParseORCA(path) {
             }
             if RegExMatch(t, "^\!") {
                 kw := StrLower(t)
-                if RegExMatch(kw, "(^|\s)(scants|scan_ts|scan)(\s|$)")
+                if RegExMatch(kw, "(^|\s)irc(\s|=|\(|$)")
+                    g.isIRC := true, g.calc := "IRC"
+                else if RegExMatch(kw, "(^|\s)(scants|scan_ts|scan)(\s|$)")
                     g.calc := "SCAN"
                 else if RegExMatch(kw, "(^|\s)(optts|tsopt|opt_ts)(\s|$)")
                     g.isTS := true, g.calc := "OPT"
@@ -196,6 +199,10 @@ ParseORCA(path) {
         ; ---- 主基组 (关键词行未给出时的回退): 取最后一次 "utilizes the basis:" ----
         if (InStr(L, "utilizes the basis:") && RegExMatch(L, "utilizes the basis:\s*(\S+)", &mb))
             g.basisFromOut := mb[1]
+
+        ; ---- IRC 全轨迹 xyz 文件名 ----
+        if (InStr(L, "Storing full IRC trajectory in") && RegExMatch(L, "Storing full IRC trajectory in\s+\.*\s*(\S+)", &mt))
+            g.ircXyz := mt[1]
 
         ; ---- nprocs / memory (%pal nprocs, %maxcore) ----
         if (InStr(L, "%pal") && RegExMatch(L, "i)%pal\s+nprocs\s+(\d+)", &np_))
@@ -457,6 +464,10 @@ ParseORCA(path) {
 
     ; ---- 解析最后一个 NORMAL MODES 段的位移矩阵 ----
     ParseNormalModes(lines, n, g)
+
+    ; ---- IRC: 读取全轨迹 xyz + IRC PATH SUMMARY ----
+    if (g.isIRC)
+        LoadIrcData(g, path)
 }
 
 ParseNormalModes(lines, n, g) {
@@ -553,6 +564,191 @@ Z2Sym(z) {
 
 NormSym(label) {
     return RegExMatch(label, "^\d+$") ? Z2Sym(label) : label
+}
+
+; ---------------------------------------------------------------
+; IRC: 读取 ORCA 全轨迹 xyz + IRC PATH SUMMARY
+; ---------------------------------------------------------------
+IrcFindXyz(g, outPath) {
+    SplitPath(outPath, &nm0, &dir, &ext0, &base)
+    cands := []
+    if (g.ircXyz != "") {
+        SplitPath(g.ircXyz, &nm)
+        if (nm != "")
+            cands.Push(dir . "\" . nm)
+    }
+    cands.Push(dir . "\" . base . "_IRC_Full_trj.xyz")
+    cands.Push(dir . "\" . base . "_Full_trj.xyz")
+    Loop Files, dir . "\*.xyz" {
+        fl := StrLower(A_LoopFileName)
+        if (InStr(fl, "full_trj") || (InStr(fl, "irc") && InStr(fl, "trj")))
+            cands.Push(A_LoopFileFullPath)
+    }
+    For c in cands
+        if FileExist(c)
+            return c
+    return ""
+}
+
+IrcReadXyz(path) {
+    frames := []
+    xl := StrSplit(FileRead(path), "`n", "`r")
+    n := xl.Length
+    i := 1
+    While (i <= n) {
+        s := Trim(xl[i])
+        if (s = "" || !RegExMatch(s, "^\d+$")) {
+            i++
+            continue
+        }
+        na := Integer(s)
+        if (i + 1 > n)
+            break
+        comment := xl[i + 1]
+        energy := ""
+        if RegExMatch(comment, "\bE\s+(-?\d+(?:\.\d+)?(?:[EeDd][-+]?\d+)?)", &me) {
+            ev := StrReplace(StrReplace(me[1], "D", "E"), "d", "e")
+            energy := Number(ev)
+        }
+        i += 2
+        geom := []
+        Loop na {
+            if (i > n)
+                break
+            toks := []
+            For p in StrSplit(Trim(xl[i]), " ", "`t")
+                if (p != "")
+                    toks.Push(p)
+            i++
+            if (toks.Length < 4)
+                continue
+            if (IsNum(toks[2]) && IsNum(toks[3]) && IsNum(toks[4]))
+                geom.Push([NormSym(toks[1]), toks[2] + 0, toks[3] + 0, toks[4] + 0])
+        }
+        if (geom.Length)
+            frames.Push({geom:geom, energy:energy, etot:""
+                        , conv:{eChg:"", rmsG:"", maxG:"", rmsS:"", maxS:""}
+                        , yesE:0, yesRG:0, yesMG:0, yesRS:0, yesMS:0
+                        , converged:true, td:[], scanStep:0, scanVal:""
+                        , mulC:[], mulS:[], hasMulSpin:false
+                        , ircStep:0, ircPath:1, ircNet:0.0, ircChg:0.0
+                        , ircMaxg:"", ircRmsg:"", isTs:false})
+    }
+    return frames
+}
+
+IrcParseSummary(lines, n) {
+    rows := []
+    i := 1
+    While (i <= n) {
+        if InStr(lines[i], "IRC PATH SUMMARY") {
+            j := i + 1
+            While (j <= n && !InStr(lines[j], "E(Eh)"))
+                j++
+            j++
+            While (j <= n) {
+                if RegExMatch(lines[j], "^\s*(\d+)\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)(.*)$", &m) {
+                    rows.Push({step:Integer(m[1]), energy:m[2], de:m[3], maxg:m[4], rmsg:m[5]
+                             , ts:InStr(m[6], "TS") ? true : false})
+                    j++
+                } else if (Trim(lines[j]) = "") {
+                    j++
+                } else {
+                    break
+                }
+            }
+            break
+        }
+        i++
+    }
+    return rows
+}
+
+IrcRmsd(a, b) {
+    na := Min(a.Length, b.Length)
+    if (na = 0)
+        return 0.0
+    s := 0.0
+    Loop na {
+        k := A_Index
+        s += (a[k][2] - b[k][2]) ** 2 + (a[k][3] - b[k][3]) ** 2 + (a[k][4] - b[k][4]) ** 2
+    }
+    return Sqrt(s / na)
+}
+
+LoadIrcData(g, outPath) {
+    lines := g.lines
+    n := lines.Length
+    rows := IrcParseSummary(lines, n)
+    xyz := IrcFindXyz(g, outPath)
+    if (xyz = "") {
+        Dbg("WARN: IRC trajectory xyz not found next to " . outPath)
+        g.calc := "SP"
+        return
+    }
+    frames := IrcReadXyz(xyz)
+    if (frames.Length = 0) {
+        Dbg("WARN: IRC trajectory xyz has no frames: " . xyz)
+        g.calc := "SP"
+        return
+    }
+    g.ircXyz := xyz
+    For idx, f in frames {
+        f.ircStep := idx
+        if (idx <= rows.Length) {
+            r := rows[idx]
+            f.ircMaxg := r.maxg
+            f.ircRmsg := r.rmsg
+            f.isTs := (r.ts || Abs(r.de + 0) < 1e-9)
+            if (f.energy = "")
+                f.energy := r.energy + 0
+        }
+    }
+    ; TS 在帧序列中的位置
+    tsIdx := 0
+    For idx, f in frames
+        if f.isTs {
+            tsIdx := idx
+            break
+        }
+    if (tsIdx = 0) {
+        best := -1.0e300
+        bestIdx := 1
+        For idx, f in frames
+            if (f.energy != "" && (f.energy + 0) > best) {
+                best := f.energy + 0
+                bestIdx := idx
+            }
+        tsIdx := bestIdx
+    }
+    ; 相邻帧 RMS 位移 => 反应坐标 (TS=0, 逆向为负, 正向为正)
+    step := [0.0]
+    Loop frames.Length - 1
+        step.Push(IrcRmsd(frames[A_Index].geom, frames[A_Index + 1].geom))
+    frames[tsIdx].ircNet := 0.0
+    k := tsIdx
+    While (k > 1) {
+        frames[k - 1].ircNet := frames[k].ircNet - step[k]
+        k--
+    }
+    k := tsIdx
+    While (k < frames.Length) {
+        frames[k + 1].ircNet := frames[k].ircNet + step[k + 1]
+        k++
+    }
+    For idx, f in frames {
+        f.ircPath := (idx < tsIdx) ? 2 : 1
+        f.ircChg := (idx > 1) ? Abs(step[idx]) : 0.0
+    }
+    g.frames := frames
+    g.natoms := frames[1].geom.Length
+    g.syms := [], g.nums := []
+    For a in frames[1].geom {
+        g.syms.Push(a[1])
+        g.nums.Push(AtomNum(a[1]))
+    }
+    g.calc := "IRC"
+    Dbg("IRC frames=" . frames.Length . " xyz=" . xyz . " ts_idx=" . tsIdx)
 }
 
 ; ---------------------------------------------------------------
@@ -766,6 +962,16 @@ WriteLog(outFile, srcFile, frames) {
     fi := 0
     For f in frames {
         fi++
+        if (g.calc = "IRC") {
+            ; GV 的 IRC 解析按"每点两个块"配对；每帧输出两份，确保读取全部构型
+            fb := []
+            WriteIrcFrame(fb, f, g, nf)
+            For ln in fb
+                o.Push(ln)
+            For ln in fb
+                o.Push(ln)
+            continue
+        }
         WriteOrientation(o, f.geom, true)
         WriteOrientation(o, f.geom)
         ; 能量: TD 优化用激发态总能量 —— 必须用 G16 规范格式供 GaussView 解析
@@ -804,6 +1010,22 @@ WriteLog(outFile, srcFile, frames) {
                 o.Push(" ! Next scan point: " . frames[fi + 1].scanVal)
             o.Push("")
         }
+    }
+
+    ; IRC 路径汇总表
+    if (g.calc = "IRC") {
+        o.Push(" ----------------------------------------------------------------")
+        o.Push("                 SUMMARY OF REACTION PATH FOLLOWING:")
+        o.Push(" ----------------------------------------------------------------")
+        o.Push("          ENERGY     RX.COORD")
+        For f in frames {
+            if (f.energy = "")
+                continue
+            o.Push("  " . PadL(f.ircStep, 5) . "  " . PadL(Format("{:.8f}", f.energy), 14)
+                 . "  " . PadL(Format("{:.5f}", f.ircNet), 10) . (f.isTs ? "  <= TS" : ""))
+        }
+        o.Push(" ----------------------------------------------------------------")
+        o.Push("")
     }
 
     ; 收敛声明
@@ -900,6 +1122,49 @@ WriteOrientation(o, geom, input := false) {
         z := (ai <= g.nums.Length) ? g.nums[ai] : AtomNum(a[1])
         o.Push(" " . PadL(ai, 6) . PadL(z, 11) . PadL(0, 12)
              . PadL(Format("{:.6f}", a[2]), 16) . PadL(Format("{:.6f}", a[3]), 12)
+             . PadL(Format("{:.6f}", a[4]), 12))
+    }
+    o.Push(" ---------------------------------------------------------------------")
+}
+
+WriteIrcFrame(o, f, g, nf) {
+    WriteOrientation(o, f.geom, true)
+    WriteOrientation(o, f.geom)
+    en := (g.isTD && f.etot != "") ? f.etot : f.energy
+    if (en != "") {
+        meth := (g.mult > 1) ? "UKS" : "RKS"
+        o.Push(" SCF Done:  E(" . meth . ") =  " . Format("{:.10f}", en)
+             . "     A.U. after    1 cycles")
+    }
+    if (f.ircMaxg != "" || f.ircRmsg != "")
+        o.Push(" Cartesian Forces:  Max " . (f.ircMaxg != "" ? f.ircMaxg : "0.000000")
+             . " RMS " . (f.ircRmsg != "" ? f.ircRmsg : "0.000000"))
+    o.Push(" IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC-IRC")
+    o.Push(" Pt " . PadL(f.ircStep, 2) . " Step number " . PadL(f.ircStep, 3)
+         . " out of a maximum of " . PadL(nf, 3))
+    o.Push(" Point Number: " . PadL(f.ircStep, 3) . "          Path Number: " . PadL(f.ircPath, 3))
+    WriteCurrentStructure(o, f.geom)
+    o.Push(" Optimization completed.")
+    o.Push("    -- Optimized point # " . PadL(f.ircStep, 3) . " Found.")
+    o.Push("   CHANGE IN THE REACTION COORDINATE =  " . Format("{:10.5f}", f.ircChg))
+    o.Push("   NET REACTION COORDINATE UP TO THIS POINT =  " . Format("{:10.5f}", f.ircNet))
+    o.Push("")
+}
+
+WriteCurrentStructure(o, geom) {
+    global g
+    o.Push("                    CURRENT STRUCTURE")
+    o.Push("                Cartesian Coordinates (Ang):                ")
+    o.Push(" ---------------------------------------------------------------------")
+    o.Push(" Center     Atomic                     Coordinates (Angstroms)")
+    o.Push(" Number     Number                        X           Y           Z")
+    o.Push(" ---------------------------------------------------------------------")
+    ai := 0
+    For a in geom {
+        ai++
+        z := (ai <= g.nums.Length) ? g.nums[ai] : AtomNum(a[1])
+        o.Push(" " . PadL(ai, 6) . PadL(z, 11) . "               "
+             . PadL(Format("{:.6f}", a[2]), 12) . PadL(Format("{:.6f}", a[3]), 12)
              . PadL(Format("{:.6f}", a[4]), 12))
     }
     o.Push(" ---------------------------------------------------------------------")
