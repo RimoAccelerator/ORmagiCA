@@ -224,6 +224,7 @@ class Run:
         self.isTS = False
         self.isTD = False
         self.isIRC = False
+        self.isIRCA = False
         self.irc_xyz = ""
         self.hasFreq = False
         self.nbasis = 0
@@ -399,6 +400,10 @@ def load_irc_data(g: "Run", out_path: str, lines, n):
         return
 
     g.irc_xyz = xyz
+    irca_coord = {}
+    irca_ecomp = {}
+    if g.isIRCA:
+        irca_coord, irca_ecomp = _irca_parse_tables(lines, n)
     for idx, f in enumerate(frames):
         f.irc_step = idx + 1
         if idx < len(rows):
@@ -408,25 +413,42 @@ def load_irc_data(g: "Run", out_path: str, lines, n):
             f.is_ts = r["ts"] or (abs(float(r["de"])) < 1e-9)
             if f.energy == "":
                 f.energy = r["energy"]
+        if (idx + 1) in irca_ecomp and f.energy == "":
+            f.energy = irca_ecomp[idx + 1]
 
-    # TS 在帧序列中的位置 (ORCA 全轨迹顺序: backward ... TS ... forward)
-    ts_idx = next((i for i, f in enumerate(frames) if f.is_ts), -1)
-    if ts_idx < 0:
-        vals = [(float(f.energy), i) for i, f in enumerate(frames) if f.energy != ""]
-        ts_idx = max(vals)[1] if vals else len(frames) // 2
+    # IRCA 报告: 直接采用报告中的 IRC 坐标 (质量加权路径坐标, TS=0)
+    use_table_coord = (bool(irca_coord)
+                       and all((i + 1) in irca_coord for i in range(len(frames))))
+    if use_table_coord:
+        for i, f in enumerate(frames):
+            f.irc_net = irca_coord[i + 1]
+        ts_idx = next((i for i, f in enumerate(frames) if abs(f.irc_net) < 1e-6), -1)
+        if ts_idx < 0:
+            vals = [(float(f.energy), i) for i, f in enumerate(frames) if f.energy != ""]
+            ts_idx = max(vals)[1] if vals else len(frames) // 2
+        for i, f in enumerate(frames):
+            f.is_ts = (i == ts_idx)
+            f.irc_path = 2 if i < ts_idx else 1
+            f.irc_chg = abs(f.irc_net - frames[i - 1].irc_net) if i > 0 else 0.0
+    else:
+        # TS 在帧序列中的位置 (ORCA 全轨迹顺序: backward ... TS ... forward)
+        ts_idx = next((i for i, f in enumerate(frames) if f.is_ts), -1)
+        if ts_idx < 0:
+            vals = [(float(f.energy), i) for i, f in enumerate(frames) if f.energy != ""]
+            ts_idx = max(vals)[1] if vals else len(frames) // 2
 
-    # 相邻帧 RMS 位移 => 反应坐标 (TS 处为 0，backward 为负, forward 为正)
-    step = [0.0] * len(frames)
-    for i in range(1, len(frames)):
-        step[i] = _irc_rmsd(frames[i - 1].geom, frames[i].geom)
-    frames[ts_idx].irc_net = 0.0
-    for i in range(ts_idx, 0, -1):
-        frames[i - 1].irc_net = frames[i].irc_net - step[i]
-    for i in range(ts_idx, len(frames) - 1):
-        frames[i + 1].irc_net = frames[i].irc_net + step[i + 1]
-    for i, f in enumerate(frames):
-        f.irc_path = 2 if i < ts_idx else 1
-        f.irc_chg = abs(step[i]) if i > 0 else 0.0
+        # 相邻帧 RMS 位移 => 反应坐标 (TS 处为 0，backward 为负, forward 为正)
+        step = [0.0] * len(frames)
+        for i in range(1, len(frames)):
+            step[i] = _irc_rmsd(frames[i - 1].geom, frames[i].geom)
+        frames[ts_idx].irc_net = 0.0
+        for i in range(ts_idx, 0, -1):
+            frames[i - 1].irc_net = frames[i].irc_net - step[i]
+        for i in range(ts_idx, len(frames) - 1):
+            frames[i + 1].irc_net = frames[i].irc_net + step[i + 1]
+        for i, f in enumerate(frames):
+            f.irc_path = 2 if i < ts_idx else 1
+            f.irc_chg = abs(step[i]) if i > 0 else 0.0
 
     g.frames = frames
     g.natoms = len(frames[0].geom)
@@ -434,7 +456,98 @@ def load_irc_data(g: "Run", out_path: str, lines, n):
     g.nums = [atom_num(s) for s in g.syms]
     g.calc = "IRC"
     dbg("IRC frames=" + str(len(frames)) + " xyz=" + os.path.basename(xyz)
-        + " ts_idx=" + str(ts_idx + 1))
+        + " ts_idx=" + str(ts_idx + 1)
+        + (" (IRCA table)" if use_table_coord else ""))
+
+
+def _irca_parse_tables(lines, n):
+    """解析 IRCA 报告的 Property / DIAS 表：返回 (step->IRC 坐标, step->E(complex))。"""
+    coord = {}
+    ecomp = {}
+    i = 0
+    while i < n:
+        L = lines[i]
+        if "|" in L and "Step" in L:
+            heads = [h.strip() for h in L.split("|")]
+            if heads and heads[0].lower() == "step":
+                irc_idx = None
+                e_idx = None
+                for k, h in enumerate(heads):
+                    hl = h.lower()
+                    if hl == "irc":
+                        irc_idx = k
+                    elif hl == "e(complex)":
+                        e_idx = k
+                j = i + 1
+                if j < n and lines[j].strip().startswith("---"):
+                    j += 1
+                while j < n:
+                    row = lines[j]
+                    if "|" not in row:
+                        break
+                    cols = [c.strip() for c in row.split("|")]
+                    if len(cols) < 2 or not cols[0].isdigit():
+                        break
+                    step = int(cols[0])
+                    if irc_idx is not None and irc_idx < len(cols):
+                        try:
+                            coord[step] = float(cols[irc_idx])
+                        except ValueError:
+                            pass
+                    if e_idx is not None and e_idx < len(cols):
+                        ecomp[step] = cols[e_idx]
+                    j += 1
+                i = j - 1
+        i += 1
+    return coord, ecomp
+
+
+def _parse_kw_text(g, text):
+    """解析一行 ! 关键字(来自 ORCA 回显或 IRCA 的 template 块)。"""
+    kwraw = re.match(r"^\s*!\s*(.+)$", text)
+    if kwraw:
+        g.kw_line = kwraw.group(1).strip()
+        for tk in g.kw_line.split(" "):
+            tlk = tk.lower()
+            if tlk == "" or tlk == "!":
+                continue
+            # 含 / 或 ( 的 token (辅基/溶剂/带括号) 一律不当作 functional/basis
+            if "/" in tk or "(" in tk:
+                if tlk == "scan":
+                    g.functional = tk
+                elif tlk not in (g.functional.lower() if g.functional else "",
+                                 g.basis.lower() if g.basis else ""):
+                    g.kw_verbatim.append(tk)
+                continue
+            if (g.functional == "" and (FUNC_RE.match(tlk)
+                                        or tlk == "scan")):
+                g.functional = tk
+            elif g.basis == "" and BASIS_RE.match(tlk) and "/" not in tlk:
+                g.basis = tk
+            else:
+                sv = re.match(r"^(smd|cpcm)\((.+)\)", tlk)
+                if sv:
+                    g.solvent = sv.group(2)
+                # 逐字保留非 functional/basis 的关键词
+                if tlk not in (g.functional.lower() if g.functional else "",
+                               g.basis.lower() if g.basis else ""):
+                    g.kw_verbatim.append(tk)
+    if re.match(r"^\s*!", text):
+        kw = text.lower()
+        if re.search(r"(^|\s)irc(\s|=|\(|$)", kw):
+            g.isIRC = True
+            g.calc = "IRC"
+        elif re.search(r"(^|\s)(scants|scan_ts|scan)(\s|$)", kw):
+            g.calc = "SCAN"
+        elif re.search(r"(^|\s)(optts|tsopt|opt_ts)(\s|$)", kw):
+            g.isTS = True
+            g.calc = "OPT"
+        elif re.search(r"(^|\s)(verytightopt|tightopt|looseopt|opt|copt)(\s|$)", kw):
+            g.calc = "OPT"
+        if re.search(r"(^|\s)(freq|numfreq)(\s|$)", kw):
+            g.hasFreq = True
+        if re.search(r"(^|\s)(td|cis|steom|rocis)(\s|$)", kw):
+            g.isTD = True
 
 
 def parse_orca(path: str) -> Run:
@@ -447,11 +560,31 @@ def parse_orca(path: str) -> Run:
     in_constraints = False
     in_absorb = False
     absorb_idx = 0
+    in_template = False
 
     i = -1
     while i + 1 < n:
         i += 1
         L = lines[i]
+
+        # ---- IRCA 报告 (IRC distortion/interaction and population analysis) ----
+        if "IRC distortion/interaction and population analysis" in L:
+            g.isIRCA = True
+            g.isIRC = True
+            g.calc = "IRC"
+        mtr = re.match(r"^\s*Trajectory\s*:\s*(.+?)\s*$", L)
+        if mtr:
+            g.irc_xyz = mtr.group(1).strip()
+        mcm = re.match(r"^\s*Complex charge/mult\s*:\s*(-?\d+)\s+(\d+)", L)
+        if mcm:
+            g.charge = int(mcm.group(1))
+            g.mult = int(mcm.group(2))
+        if L.strip() == "template":
+            in_template = True
+        elif L.strip() == "end template":
+            in_template = False
+        elif in_template and not L.startswith("|"):
+            _parse_kw_text(g, L)
 
         # ---- 输入回显区 (仅当行以 | 开头才匹配) ----
         m = re.match(r"^\|\s*\d+>\s*(.*)$", L) if L.startswith("|") else None
@@ -462,50 +595,7 @@ def parse_orca(path: str) -> Run:
             nr = re.search(r"nroots\s+(\d+)", t, re.I)
             if nr:
                 g.nroots = int(nr.group(1))
-            kwraw = re.match(r"^\s*!\s*(.+)$", t)
-            if kwraw:
-                g.kw_line = kwraw.group(1).strip()
-                for tk in g.kw_line.split(" "):
-                    tlk = tk.lower()
-                    if tlk == "" or tlk == "!":
-                        continue
-                    # 含 / 或 ( 的 token (辅基/溶剂/带括号) 一律不当作 functional/basis
-                    if "/" in tk or "(" in tk:
-                        if tlk == "scan":
-                            g.functional = tk
-                        elif tlk not in (g.functional.lower() if g.functional else "",
-                                         g.basis.lower() if g.basis else ""):
-                            g.kw_verbatim.append(tk)
-                        continue
-                    if (g.functional == "" and (FUNC_RE.match(tlk)
-                                                or tlk == "scan")):
-                        g.functional = tk
-                    elif g.basis == "" and BASIS_RE.match(tlk) and "/" not in tlk:
-                        g.basis = tk
-                    else:
-                        sv = re.match(r"^(smd|cpcm)\((.+)\)", tlk)
-                        if sv:
-                            g.solvent = sv.group(2)
-                        # 逐字保留非 functional/basis 的关键词
-                        if tlk not in (g.functional.lower() if g.functional else "",
-                                       g.basis.lower() if g.basis else ""):
-                            g.kw_verbatim.append(tk)
-            if re.match(r"^!", t):
-                kw = t.lower()
-                if re.search(r"(^|\s)irc(\s|=|\(|$)", kw):
-                    g.isIRC = True
-                    g.calc = "IRC"
-                elif re.search(r"(^|\s)(scants|scan_ts|scan)(\s|$)", kw):
-                    g.calc = "SCAN"
-                elif re.search(r"(^|\s)(optts|tsopt|opt_ts)(\s|$)", kw):
-                    g.isTS = True
-                    g.calc = "OPT"
-                elif re.search(r"(^|\s)(verytightopt|tightopt|looseopt|opt|copt)(\s|$)", kw):
-                    g.calc = "OPT"
-                if re.search(r"(^|\s)(freq|numfreq)(\s|$)", kw):
-                    g.hasFreq = True
-                if re.search(r"(^|\s)(td|cis|steom|rocis)(\s|$)", kw):
-                    g.isTD = True
+            _parse_kw_text(g, t)
             # %geom 块内的约束
             if re.match(r"^\s*Constraints\s*$", t, re.I):
                 in_constraints = True

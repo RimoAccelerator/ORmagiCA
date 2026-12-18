@@ -74,7 +74,7 @@ Main() {
 ParseORCA(path) {
     global g
     g := { natoms:0, syms:[], nums:[], charge:0, mult:1
-         , calc:"SP", isTS:false, isTD:false, isIRC:false, hasFreq:false
+         , calc:"SP", isTS:false, isTD:false, isIRC:false, isIRCA:false, hasFreq:false
          , ircXyz:""
          , nbasis:0, frames:[], curFrame:0
          , constraints:[], scanDef:"", scanVal:""
@@ -85,7 +85,7 @@ ParseORCA(path) {
          , lowC:[], lowS:[], hasLowSpin:false
          , nprocs:0, maxcore:0, kwVerbatim:[] }
 
-    lines := StrSplit(FileRead(path), "`n", "`r")
+    lines := StrSplit(FileRead(path, "UTF-8"), "`n", "`r")
     g.lines := lines
     n := lines.Length
 
@@ -95,10 +95,26 @@ ParseORCA(path) {
     inConstraints := false
     inAbsorb := false
     absorbIdx := 0
+    inTemplate := false
 
     While (i < n) {
         i++
         L := lines[i]
+
+        ; ---- IRCA report (IRC distortion/interaction and population analysis) ----
+        if InStr(L, "IRC distortion/interaction and population analysis") {
+            g.isIRCA := true, g.isIRC := true, g.calc := "IRC"
+        }
+        if RegExMatch(L, "^\s*Trajectory\s*:\s*(.+?)\s*$", &mtr)
+            g.ircXyz := Trim(mtr[1])
+        if RegExMatch(L, "^\s*Complex charge/mult\s*:\s*(-?\d+)\s+(\d+)", &mcm)
+            g.charge := Integer(mcm[1]), g.mult := Integer(mcm[2])
+        if (Trim(L) = "template")
+            inTemplate := true
+        else if (Trim(L) = "end template")
+            inTemplate := false
+        else if (inTemplate && SubStr(L, 1, 1) != "|")
+            ProcessKwText(g, L)
 
         ; ---- 输入回显区 (仅当行以 | 开头才匹配) ----
         if (SubStr(L, 1, 1) = "|" && RegExMatch(L, "^\|\s*\d+>\s*(.*)$", &m)) {
@@ -108,53 +124,7 @@ ParseORCA(path) {
                 g.isTD := true
             if RegExMatch(t, "i)nroots\s+(\d+)", &nr)
                 g.nroots := Integer(nr[1])
-            if RegExMatch(t, "^\s*!\s*(.+)$", &kwraw) {
-                g.kwLine := Trim(kwraw[1])
-                toks := StrSplit(g.kwLine, " ")
-                For tk in toks {
-                    tlk := StrLower(tk)
-                    if (tlk = "" || tlk = "!")
-                        continue
-                    ; 含 / 或 ( 的 token (辅基/溶剂/带括号) 一律不当作 functional/basis
-                    if (InStr(tk, "/") || InStr(tk, "(")) {
-                        if (tlk = "scan")
-                            g.functional := tk
-                        else if (tlk != StrLower(g.functional) && tlk != StrLower(g.basis))
-                            g.kwVerbatim.Push(tk)
-                        continue
-                    }
-                    if (g.functional = "" && (RegExMatch(tlk, "^(rpbe|revpbe|rpbeh|pbe0|pbe|pbesol|pbeh|b3lyp|b3p86|b3pw91|b1lyp|b2plyp|b2gpplyp|b97|wb97|m06|tpss|tpssh|tpss0|r2scan|rscan|revtpss|otpss|bp86|blyp|olyp|opbe|pw91|pw6b95|hse|hsesol|dsd|pwpb95|lda|svwn|bhandh|bhandhlyp|cam-|lc-|hf|mp2|ccsd|dlpno|sos-|soss-)") || tlk = "scan"))
-                        g.functional := tk
-                    else if (g.basis = "" && RegExMatch(tlk, "^(def2|cc-p|cc-pv|aug-|sto-|6-3|lanl|sarc|dz|tz|qz|svp|tzv|qzv|pc-|ma)") && !InStr(tlk, "/"))
-                        g.basis := tk
-                    else if RegExMatch(tlk, "^(smd|cpcm)\((.+)\)", &sv) {
-                        g.solvent := sv[2]
-                        ; solvent 也要逐字保留
-                        if (tlk != StrLower(g.functional) && tlk != StrLower(g.basis))
-                            g.kwVerbatim.Push(tk)
-                    }
-                    else {
-                        ; 逐字保留非 functional/basis 的关键词 (optts/opt/freq/scants/TD...)
-                        if (tlk != StrLower(g.functional) && tlk != StrLower(g.basis))
-                            g.kwVerbatim.Push(tk)
-                    }
-                }
-            }
-            if RegExMatch(t, "^\!") {
-                kw := StrLower(t)
-                if RegExMatch(kw, "(^|\s)irc(\s|=|\(|$)")
-                    g.isIRC := true, g.calc := "IRC"
-                else if RegExMatch(kw, "(^|\s)(scants|scan_ts|scan)(\s|$)")
-                    g.calc := "SCAN"
-                else if RegExMatch(kw, "(^|\s)(optts|tsopt|opt_ts)(\s|$)")
-                    g.isTS := true, g.calc := "OPT"
-                else if RegExMatch(kw, "(^|\s)(verytightopt|tightopt|looseopt|opt|copt)(\s|$)")
-                    g.calc := "OPT"
-                if RegExMatch(kw, "(^|\s)(freq|numfreq)(\s|$)")
-                    g.hasFreq := true
-                if RegExMatch(kw, "(^|\s)(td|cis|steom|rocis)(\s|$)")
-                    g.isTD := true
-            }
+            ProcessKwText(g, t)
             ; %geom 块内的约束与扫描定义
             if RegExMatch(t, "i)^\s*Constraints\s*$")
                 inConstraints := true
@@ -569,6 +539,54 @@ NormSym(label) {
 ; ---------------------------------------------------------------
 ; IRC: 读取 ORCA 全轨迹 xyz + IRC PATH SUMMARY
 ; ---------------------------------------------------------------
+ProcessKwText(g, text) {
+    if RegExMatch(text, "^\s*!\s*(.+)$", &kwraw) {
+        g.kwLine := Trim(kwraw[1])
+        toks := StrSplit(g.kwLine, " ")
+        For tk in toks {
+            tlk := StrLower(tk)
+            if (tlk = "" || tlk = "!")
+                continue
+            ; tokens with / or ( (aux basis / solvent / parentheses) are not functional/basis
+            if (InStr(tk, "/") || InStr(tk, "(")) {
+                if (tlk = "scan")
+                    g.functional := tk
+                else if (tlk != StrLower(g.functional) && tlk != StrLower(g.basis))
+                    g.kwVerbatim.Push(tk)
+                continue
+            }
+            if (g.functional = "" && (RegExMatch(tlk, "^(rpbe|revpbe|rpbeh|pbe0|pbe|pbesol|pbeh|b3lyp|b3p86|b3pw91|b1lyp|b2plyp|b2gpplyp|b97|wb97|m06|tpss|tpssh|tpss0|r2scan|rscan|revtpss|otpss|bp86|blyp|olyp|opbe|pw91|pw6b95|hse|hsesol|dsd|pwpb95|lda|svwn|bhandh|bhandhlyp|cam-|lc-|hf|mp2|ccsd|dlpno|sos-|soss-)") || tlk = "scan"))
+                g.functional := tk
+            else if (g.basis = "" && RegExMatch(tlk, "^(def2|cc-p|cc-pv|aug-|sto-|6-3|lanl|sarc|dz|tz|qz|svp|tzv|qzv|pc-|ma)") && !InStr(tlk, "/"))
+                g.basis := tk
+            else if RegExMatch(tlk, "^(smd|cpcm)\((.+)\)", &sv) {
+                g.solvent := sv[2]
+                if (tlk != StrLower(g.functional) && tlk != StrLower(g.basis))
+                    g.kwVerbatim.Push(tk)
+            }
+            else {
+                if (tlk != StrLower(g.functional) && tlk != StrLower(g.basis))
+                    g.kwVerbatim.Push(tk)
+            }
+        }
+    }
+    if RegExMatch(text, "^\s*!") {
+        kw := StrLower(text)
+        if RegExMatch(kw, "(^|\s)irc(\s|=|\(|$)")
+            g.isIRC := true, g.calc := "IRC"
+        else if RegExMatch(kw, "(^|\s)(scants|scan_ts|scan)(\s|$)")
+            g.calc := "SCAN"
+        else if RegExMatch(kw, "(^|\s)(optts|tsopt|opt_ts)(\s|$)")
+            g.isTS := true, g.calc := "OPT"
+        else if RegExMatch(kw, "(^|\s)(verytightopt|tightopt|looseopt|opt|copt)(\s|$)")
+            g.calc := "OPT"
+        if RegExMatch(kw, "(^|\s)(freq|numfreq)(\s|$)")
+            g.hasFreq := true
+        if RegExMatch(kw, "(^|\s)(td|cis|steom|rocis)(\s|$)")
+            g.isTD := true
+    }
+}
+
 IrcFindXyz(g, outPath) {
     SplitPath(outPath, &nm0, &dir, &ext0, &base)
     cands := []
@@ -676,6 +694,50 @@ IrcRmsd(a, b) {
     return Sqrt(s / na)
 }
 
+IrcParseIrcATables(lines, n) {
+    coord := Map()
+    eMap := Map()
+    i := 1
+    While (i <= n) {
+        if (InStr(lines[i], "|") && InStr(lines[i], "Step")) {
+            heads := []
+            For h in StrSplit(lines[i], "|")
+                heads.Push(Trim(h))
+            if (heads.Length >= 2 && StrLower(heads[1]) = "step") {
+                ircIdx := 0, eIdx := 0
+                For k, h in heads {
+                    hl := StrLower(h)
+                    if (hl = "irc")
+                        ircIdx := k
+                    else if (hl = "e(complex)")
+                        eIdx := k
+                }
+                j := i + 1
+                if (j <= n && SubStr(Trim(lines[j]), 1, 3) = "---")
+                    j++
+                While (j <= n) {
+                    if !InStr(lines[j], "|")
+                        break
+                    cols := []
+                    For c in StrSplit(lines[j], "|")
+                        cols.Push(Trim(c))
+                    if (cols.Length < 2 || !RegExMatch(cols[1], "^\d+$"))
+                        break
+                    step := Integer(cols[1])
+                    if (ircIdx && ircIdx <= cols.Length && IsNum(cols[ircIdx]))
+                        coord[step] := cols[ircIdx] + 0
+                    if (eIdx && eIdx <= cols.Length && IsNum(cols[eIdx]))
+                        eMap[step] := cols[eIdx] + 0
+                    j++
+                }
+                i := j - 1
+            }
+        }
+        i++
+    }
+    return {coord: coord, e: eMap}
+}
+
 LoadIrcData(g, outPath) {
     lines := g.lines
     n := lines.Length
@@ -693,6 +755,9 @@ LoadIrcData(g, outPath) {
         return
     }
     g.ircXyz := xyz
+    irca := {coord: Map(), e: Map()}
+    if (g.isIRCA)
+        irca := IrcParseIrcATables(lines, n)
     For idx, f in frames {
         f.ircStep := idx
         if (idx <= rows.Length) {
@@ -703,42 +768,80 @@ LoadIrcData(g, outPath) {
             if (f.energy = "")
                 f.energy := r.energy + 0
         }
+        if (irca.e.Has(idx) && f.energy = "")
+            f.energy := irca.e[idx]
     }
-    ; TS 在帧序列中的位置
-    tsIdx := 0
-    For idx, f in frames
-        if f.isTs {
-            tsIdx := idx
-            break
-        }
-    if (tsIdx = 0) {
-        best := -1.0e300
-        bestIdx := 1
-        For idx, f in frames
-            if (f.energy != "" && (f.energy + 0) > best) {
-                best := f.energy + 0
-                bestIdx := idx
+    useTable := (irca.coord.Count > 0)
+    if (useTable) {
+        Loop frames.Length {
+            if !irca.coord.Has(A_Index) {
+                useTable := false
+                break
             }
-        tsIdx := bestIdx
+        }
     }
-    ; 相邻帧 RMS 位移 => 反应坐标 (TS=0, 逆向为负, 正向为正)
-    step := [0.0]
-    Loop frames.Length - 1
-        step.Push(IrcRmsd(frames[A_Index].geom, frames[A_Index + 1].geom))
-    frames[tsIdx].ircNet := 0.0
-    k := tsIdx
-    While (k > 1) {
-        frames[k - 1].ircNet := frames[k].ircNet - step[k]
-        k--
-    }
-    k := tsIdx
-    While (k < frames.Length) {
-        frames[k + 1].ircNet := frames[k].ircNet + step[k + 1]
-        k++
-    }
-    For idx, f in frames {
-        f.ircPath := (idx < tsIdx) ? 2 : 1
-        f.ircChg := (idx > 1) ? Abs(step[idx]) : 0.0
+    tsIdx := 0
+    if (useTable) {
+        ; IRCA report: use the reported IRC coordinate directly (TS=0)
+        For idx, f in frames
+            f.ircNet := irca.coord[idx]
+        For idx, f in frames
+            if (Abs(f.ircNet) < 1e-6) {
+                tsIdx := idx
+                break
+            }
+        if (tsIdx = 0) {
+            best := -1.0e300
+            bestIdx := 1
+            For idx, f in frames
+                if (f.energy != "" && (f.energy + 0) > best) {
+                    best := f.energy + 0
+                    bestIdx := idx
+                }
+            tsIdx := bestIdx
+        }
+        For idx, f in frames {
+            f.isTs := (idx = tsIdx)
+            f.ircPath := (idx < tsIdx) ? 2 : 1
+            f.ircChg := (idx > 1) ? Abs(f.ircNet - frames[idx - 1].ircNet) : 0.0
+        }
+    } else {
+        ; TS position in the frame sequence
+        tsIdx := 0
+        For idx, f in frames
+            if f.isTs {
+                tsIdx := idx
+                break
+            }
+        if (tsIdx = 0) {
+            best := -1.0e300
+            bestIdx := 1
+            For idx, f in frames
+                if (f.energy != "" && (f.energy + 0) > best) {
+                    best := f.energy + 0
+                    bestIdx := idx
+                }
+            tsIdx := bestIdx
+        }
+        ; synthesize reaction coordinate from adjacent-frame RMSD
+        step := [0.0]
+        Loop frames.Length - 1
+            step.Push(IrcRmsd(frames[A_Index].geom, frames[A_Index + 1].geom))
+        frames[tsIdx].ircNet := 0.0
+        k := tsIdx
+        While (k > 1) {
+            frames[k - 1].ircNet := frames[k].ircNet - step[k]
+            k--
+        }
+        k := tsIdx
+        While (k < frames.Length) {
+            frames[k + 1].ircNet := frames[k].ircNet + step[k + 1]
+            k++
+        }
+        For idx, f in frames {
+            f.ircPath := (idx < tsIdx) ? 2 : 1
+            f.ircChg := (idx > 1) ? Abs(step[idx]) : 0.0
+        }
     }
     g.frames := frames
     g.natoms := frames[1].geom.Length
@@ -748,7 +851,7 @@ LoadIrcData(g, outPath) {
         g.nums.Push(AtomNum(a[1]))
     }
     g.calc := "IRC"
-    Dbg("IRC frames=" . frames.Length . " xyz=" . xyz . " ts_idx=" . tsIdx)
+    Dbg("IRC frames=" . frames.Length . " xyz=" . xyz . " ts_idx=" . tsIdx . (useTable ? " (IRCA table)" : ""))
 }
 
 ; ---------------------------------------------------------------
