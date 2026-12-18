@@ -8,6 +8,8 @@ global USE_OFAKEG := "1"
 global UI_LANG := "zh"          ; UI 语言: zh / en
 global SETTINGS_GUI := ""
 global CURRENT_KEYWORDS := "No change"
+global PENDING_LOGS := []        ; 交给 GV 的临时 log，等 GV 退出后清理
+global LOG_CLEANUP_TIMER := false
 
 ; Initialize on startup
 InitializeSettings()
@@ -870,15 +872,17 @@ ProcessOrcaOutputFile(orcaFile, filePath, fileName)
         RunWithProgress(cmd, filePath, L("orca2gaussian 转换中...", "orca2gaussian converting..."))
         generatedLog := RegExReplace(orcaFile, "\.out$") . "_fake.log"
         if FileExist(generatedLog) {
+            ; 工作目录保持干净：把生成的 .log 移到临时目录，GV 打开临时副本。
+            ; 不能立即删：GV 播放振动动画、显示位移矢量、画 IRC 曲线时会按需再读该文件。
+            logToOpen := MoveLogToTemp(generatedLog)
             ; 交给 GaussView 前把 route 行里的 "/" 转义为 "?"，GV 才不至于拆分基组关键字
             ; (例如 def2/j -> def2?j)。原始 orca2gaussian 产物仍保留 "/"。
             ; 转义失败不应弹出阻塞式错误(仍可正常打开日志)，只记录到调试文件。
-            try EscGvRoute(generatedLog)
+            try EscGvRoute(logToOpen)
             catch as e
                 try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") . " EscGvRoute failed: " . e.Message . "`n", A_Temp . "\ORmagiCA_dbg.txt")
-            OpenWithGaussView(generatedLog)
-            ; 大文件 GV 读取较慢，必须等加载完成后再删，否则会报 "Error"/"Loading of File Failed"
-            DeleteLogWhenGaussViewLoaded(generatedLog)
+            OpenWithGaussView(logToOpen)
+            ScheduleLogCleanup(logToOpen)   ; GV 关闭后删除临时 log
             return
         }
         MsgBox("orca2gaussian failed to generate a converted file.", "Error", "Icon!")
@@ -933,11 +937,11 @@ ProcessOrcaOutputFile(orcaFile, filePath, fileName)
             return
         }
         
-        ; Open file with GaussView
-        OpenWithGaussView(fakeLogFile)
-        
-        ; 等 GV 加载完再删除临时 log（超时则保留，不报错）
-        DeleteLogWhenGaussViewLoaded(fakeLogFile)
+        ; Open file with GaussView (move to temp dir so working dir stays clean;
+        ; GV needs the log file for vibration animations / IRC plots)
+        logToOpen := MoveLogToTemp(fakeLogFile)
+        OpenWithGaussView(logToOpen)
+        ScheduleLogCleanup(logToOpen)
     }
     else
     {
@@ -1408,22 +1412,70 @@ OpenWithGaussView(filePath)
     }
 }
 
-; 等待 GaussView 真正加载完文件后再删除临时 .log。
-; GV 主窗口标题形如 "G1:M48:V1 - <文件名> (...)"，加载完成后才出现；
-; 若超时(约 60 秒)仍检测不到，则保留文件，绝不提前删除(否则大文件会报 Error)。
-DeleteLogWhenGaussViewLoaded(filePath, tries := 0)
+; 把生成的 log 移到临时目录（工作目录保持干净），返回 GV 要打开的路径。
+; GV 播放振动动画、显示位移矢量、绘制 IRC 曲线时会按需再次读取该文件，
+; 所以不能在打开后立刻删除；等 GV 退出后再清理（见 ScheduleLogCleanup）。
+MoveLogToTemp(logPath)
 {
-    if !FileExist(filePath)
-        return
-    SplitPath(filePath, &name)
-    if (name != "" && WinExist(name))
-    {
-        ; 再稍等片刻确保 GV 已释放文件句柄
-        SetTimer(() => (FileExist(filePath) ? FileDelete(filePath) : ""), -1500)
-        return
+    if !FileExist(logPath)
+        return logPath
+    tempRoot := A_Temp . "\ORmagiCA"
+    if !DirExist(tempRoot)
+        DirCreate(tempRoot)
+    SplitPath(logPath, &name)
+    ; 每次转换用唯一子目录，保留原始文件名，避免多个 GV 会话互相覆盖
+    sub := tempRoot . "\" . A_TickCount
+    seq := 0
+    while DirExist(sub) {
+        seq++
+        sub := tempRoot . "\" . A_TickCount . "_" . seq
     }
-    if (tries < 60)
-        SetTimer(DeleteLogWhenGaussViewLoaded.Bind(filePath, tries + 1), -1000)
+    try {
+        DirCreate(sub)
+        dst := sub . "\" . name
+        FileMove(logPath, dst, true)
+        return dst
+    } catch {
+        return logPath   ; 移动失败则退回原路径，至少保证 GV 能正常打开
+    }
+}
+
+; 登记要清理的临时 log；等 GaussView 进程全部退出后删除。
+ScheduleLogCleanup(path)
+{
+    global PENDING_LOGS, LOG_CLEANUP_TIMER
+    PENDING_LOGS.Push({path: path, t: A_TickCount})
+    if !LOG_CLEANUP_TIMER {
+        LOG_CLEANUP_TIMER := true
+        SetTimer(CheckGaussViewExit, 1500)
+    }
+}
+
+CheckGaussViewExit()
+{
+    global PENDING_LOGS, LOG_CLEANUP_TIMER
+    ; GV 仍在运行（或刚启动）则继续等待
+    if ProcessExist("gview.exe")
+        return
+    keep := []
+    For item in PENDING_LOGS {
+        ; 给刚启动的 GV 5 秒宽限期，避免误删尚未打开的文件
+        if (A_TickCount - item.t < 5000) {
+            keep.Push(item)
+        } else {
+            SplitPath(item.path, , &dir)
+            try {
+                if FileExist(item.path)
+                    FileDelete(item.path)
+            }
+            try DirDelete(dir, false)   ; 只删空目录
+        }
+    }
+    PENDING_LOGS := keep
+    if (PENDING_LOGS.Length = 0) {
+        SetTimer(CheckGaussViewExit, 0)
+        LOG_CLEANUP_TIMER := false
+    }
 }
 
 ; 在把 .log 交给 GaussView 前，将 route 行(以 " # " 开头)里辅助基的 "/" 转义为 "?"，
