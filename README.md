@@ -61,7 +61,7 @@ In File Explorer, select an ORCA output file (`.out`) or input file (`.inp`) and
 - For `.inp` files, it will directly load them into GaussView.  
 - For `.out` files, it will use the conversion module selected in the settings (the built-in `orca2gaussian` by default, or OfakeG) to convert the format and then load it. If the conversion module is the built-in one and the job is a relaxed scan, ORmagiCA will show a progress bar and ask you to choose between `scanall` (keep all frames) and `scanlast` (keep only the last frame of each scan step) — see the note in Section 1.
 
-During conversion, an intermediate `.gjf` ending with `_fake.gjf` will be generated for `.inp` files and automatically deleted after GaussView opens it. For `.out` files the generated `_fake.log` stays **in the same directory as the `.out`** (set hidden to reduce visual clutter) and GaussView opens it there, so GaussView's Save dialog defaults to the working directory instead of a temp folder. It must remain readable during the GaussView session because GaussView reloads it on demand to play vibrational animations / show displacement vectors and to load IRC path data (deleting it right after opening leaves the frequency table visible but disables the animation). The log is deleted automatically after GaussView exits.
+During conversion, an intermediate `.gjf` ending with `_fake.gjf` will be generated for `.inp` files and automatically deleted after GaussView opens it. For `.out` files the generated `_fake.log` stays **in the same directory as the `.out`** (set hidden to reduce visual clutter) and GaussView opens it there, so GaussView's Save dialog defaults to the working directory instead of a temp folder. It must remain readable during the GaussView session because GaussView reloads it on demand to play vibrational animations / show displacement vectors and to load IRC path data (deleting it right after opening leaves the frequency table visible but disables the animation). The log is deleted automatically as soon as the GaussView window showing that file is closed (you do not need to close GaussView itself).
 
 ORmagiCA will recognize charge, spin multiplicity, `nprocs`, `memory` (converted to Gaussian’s `%memory`), keywords (starting with `!`), and other `%` options. Keywords are passed through verbatim). Options starting with `%` are placed in “Additional Input”.
 
@@ -155,7 +155,7 @@ ORmagiCA需要调用GaussView的可执行文件，以及一个用于转换ORCA�
 - 对于`.inp`文件，它会直接读取并载入到GaussView里；  
 - 对于`.out`文件，它会调用设置中选定的转换模块（默认内置`orca2gaussian`，也可选OfakeG）进行格式转换再载入。若使用的是内置模块且任务是relaxed scan，ORmagiCA会显示进度条并询问选择`scanall`（保留所有帧）还是`scanlast`（仅保留每个扫描步的最后一帧）——详见第（1）部分的说明。
 
-这些转换过程会在当前目录生成以`_fake.gjf`（`.inp`转Gaussian输入时）或`_fake.log`（`.out`转换日志）结尾的中间文件。`_fake.gjf`在GaussView打开后自动删除；**`_fake.log`保留在`.out`同目录**（设为隐藏属性减少杂乱）并由GaussView直接打开，这样GaussView的保存对话框默认就定位在工作目录，不会跳到临时目录。GaussView 会话期间该 log 必须保留（播放振动动画、显示位移矢量、读取 IRC 曲线都会按需重读它；打开后立即删除会导致 Start Animation 变灰不可用），GaussView 退出后自动删除。
+这些转换过程会在当前目录生成以`_fake.gjf`（`.inp`转Gaussian输入时）或`_fake.log`（`.out`转换日志）结尾的中间文件。`_fake.gjf`在GaussView打开后自动删除；**`_fake.log`保留在`.out`同目录**（设为隐藏属性减少杂乱）并由GaussView直接打开，这样GaussView的保存对话框默认就定位在工作目录，不会跳到临时目录。GaussView 会话期间该 log 必须保留（播放振动动画、显示位移矢量、读取 IRC 曲线都会按需重读它；打开后立即删除会导致 Start Animation 变灰不可用）；**关闭 GaussView 中该文件的窗口后即自动删除**（无需等待 GaussView 完全退出）。多个文件同时打开时，各自窗口关闭时分别清理对应的 log。
 
 无论是`.inp`还是`.out`文件，ORmagiCA都会识别其中的电荷、自旋多重度、`nprocs`并行设置、`memory`内存设置（自动换算成Gaussian的`%memory`）、关键字（以`!`开头）、其他以`%`开头的选项。由于GaussView无法预览带有斜线的关键字，诸如`*def2-SVP/C*`等中的斜线会被替换成问号。以`%`开头的选项会被统一放在“Additional Input”里。
 

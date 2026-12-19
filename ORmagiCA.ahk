@@ -1414,36 +1414,66 @@ OpenWithGaussView(filePath)
     }
 }
 
-; 登记要清理的 log（位于 .out 同目录）；等 GaussView 进程全部退出后删除。
-; 注意：log 必须在 GV 运行期间保留在原目录——GV 会按需重新读取它以播放振动动画、
-; 显示位移矢量、绘制 IRC 曲线，且 GV 的保存对话框默认目录就是该 log 所在目录。
+; 登记要清理的 log（位于 .out 同目录）；该文件在 GaussView 中的窗口关闭后即删除。
+; 注意：log 必须在窗口存在期间保留（GV 会按需重新读取它以播放振动动画、显示位移矢量、
+; 绘制 IRC 曲线，且 GV 的保存对话框默认目录就是该 log 所在目录）。
 ScheduleLogCleanup(path)
 {
     global PENDING_LOGS, LOG_CLEANUP_TIMER
-    PENDING_LOGS.Push({path: path, t: A_TickCount})
+    SplitPath(path, &name)
+    PENDING_LOGS.Push({path: path, name: name, seen: false, t: A_TickCount})
     if !LOG_CLEANUP_TIMER {
         LOG_CLEANUP_TIMER := true
-        SetTimer(CheckGaussViewExit, 1500)
+        SetTimer(CheckGaussViewExit, 500)
     }
 }
 
 CheckGaussViewExit()
 {
     global PENDING_LOGS, LOG_CLEANUP_TIMER
-    ; GV 仍在运行（或刚启动）则继续等待
-    if ProcessExist("gview.exe")
+    if (PENDING_LOGS.Length = 0) {
+        SetTimer(CheckGaussViewExit, 0)
+        LOG_CLEANUP_TIMER := false
         return
+    }
+    ; 收集所有 GaussView 窗口标题（含隐藏/最小化窗口，避免误判窗口已关闭）
+    titles := []
+    DetectHiddenWindows(true)
+    for h in WinGetList("ahk_exe gview.exe") {
+        t := WinGetTitle(h)
+        if (t != "")
+            titles.Push(t)
+    }
+    DetectHiddenWindows(false)
+    gvAlive := ProcessExist("gview.exe")
+    now := A_TickCount
     keep := []
     For item in PENDING_LOGS {
-        ; 给刚启动的 GV 5 秒宽限期，避免误删尚未打开的文件
-        if (A_TickCount - item.t < 5000) {
+        ; GV 文件窗口标题形如: G1:M18:V1 - <name> (C:/.../<name>)
+        found := false
+        For t in titles {
+            if InStr(t, " - " . item.name . " (") {
+                found := true
+                break
+            }
+        }
+        if found {
+            item.seen := true
             keep.Push(item)
-        } else {
-            try {
-                if FileExist(item.path) {
-                    try DllCall("SetFileAttributesW", "WStr", item.path, "UInt", 0x80)
-                    FileDelete(item.path)
-                }
+            continue
+        }
+        if !item.seen {
+            ; 窗口还没出现：给 GV 启动留宽限期；GV 已关闭或长时间未出现则清理
+            if (now - item.t < 5000 || (gvAlive && now - item.t < 60000)) {
+                keep.Push(item)
+                continue
+            }
+        }
+        ; 窗口曾出现且现在消失（用户关闭了该文件的窗口），或 GV 退出/超时 => 删除 log
+        try {
+            if FileExist(item.path) {
+                try DllCall("SetFileAttributesW", "WStr", item.path, "UInt", 0x80)
+                FileDelete(item.path)
             }
         }
     }
