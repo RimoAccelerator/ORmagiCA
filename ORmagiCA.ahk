@@ -872,17 +872,19 @@ ProcessOrcaOutputFile(orcaFile, filePath, fileName)
         RunWithProgress(cmd, filePath, L("orca2gaussian 转换中...", "orca2gaussian converting..."))
         generatedLog := RegExReplace(orcaFile, "\.out$") . "_fake.log"
         if FileExist(generatedLog) {
-            ; 工作目录保持干净：把生成的 .log 移到临时目录，GV 打开临时副本。
-            ; 不能立即删：GV 播放振动动画、显示位移矢量、画 IRC 曲线时会按需再读该文件。
-            logToOpen := MoveLogToTemp(generatedLog)
-            ; 交给 GaussView 前把 route 行里的 "/" 转义为 "?"，GV 才不至于拆分基组关键字
-            ; (例如 def2/j -> def2?j)。原始 orca2gaussian 产物仍保留 "/"。
-            ; 转义失败不应弹出阻塞式错误(仍可正常打开日志)，只记录到调试文件。
-            try EscGvRoute(logToOpen)
+            ; Keep the log in the .out directory (do NOT move to %TEMP%): GaussView's
+            ; Save dialog defaults to the log's directory, so the user must land in the
+            ; working directory, not a temp folder. The log must stay until GV exits
+            ; because GV reloads it on demand (vibration animation, IRC plot).
+            ; Hide it to reduce visual clutter; ScheduleLogCleanup deletes it after GV closes.
+            ; Escape auxiliary-basis "/" in the route for stable GaussView display.
+            try EscGvRoute(generatedLog)
             catch as e
                 try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") . " EscGvRoute failed: " . e.Message . "`n", A_Temp . "\ORmagiCA_dbg.txt")
-            OpenWithGaussView(logToOpen)
-            ScheduleLogCleanup(logToOpen)   ; GV 关闭后删除临时 log
+            ; Hide after EscGvRoute (which rewrites the file), before opening in GV.
+            try DllCall("SetFileAttributesW", "WStr", generatedLog, "UInt", 0x2)
+            OpenWithGaussView(generatedLog)
+            ScheduleLogCleanup(generatedLog)
             return
         }
         MsgBox("orca2gaussian failed to generate a converted file.", "Error", "Icon!")
@@ -937,11 +939,11 @@ ProcessOrcaOutputFile(orcaFile, filePath, fileName)
             return
         }
         
-        ; Open file with GaussView (move to temp dir so working dir stays clean;
-        ; GV needs the log file for vibration animations / IRC plots)
-        logToOpen := MoveLogToTemp(fakeLogFile)
-        OpenWithGaussView(logToOpen)
-        ScheduleLogCleanup(logToOpen)
+        ; Open file with GaussView from its original directory so the Save dialog
+        ; defaults to the working directory; cleanup happens after GV exits.
+        try DllCall("SetFileAttributesW", "WStr", fakeLogFile, "UInt", 0x2)
+        OpenWithGaussView(fakeLogFile)
+        ScheduleLogCleanup(fakeLogFile)
     }
     else
     {
@@ -1412,35 +1414,9 @@ OpenWithGaussView(filePath)
     }
 }
 
-; 把生成的 log 移到临时目录（工作目录保持干净），返回 GV 要打开的路径。
-; GV 播放振动动画、显示位移矢量、绘制 IRC 曲线时会按需再次读取该文件，
-; 所以不能在打开后立刻删除；等 GV 退出后再清理（见 ScheduleLogCleanup）。
-MoveLogToTemp(logPath)
-{
-    if !FileExist(logPath)
-        return logPath
-    tempRoot := A_Temp . "\ORmagiCA"
-    if !DirExist(tempRoot)
-        DirCreate(tempRoot)
-    SplitPath(logPath, &name)
-    ; 每次转换用唯一子目录，保留原始文件名，避免多个 GV 会话互相覆盖
-    sub := tempRoot . "\" . A_TickCount
-    seq := 0
-    while DirExist(sub) {
-        seq++
-        sub := tempRoot . "\" . A_TickCount . "_" . seq
-    }
-    try {
-        DirCreate(sub)
-        dst := sub . "\" . name
-        FileMove(logPath, dst, true)
-        return dst
-    } catch {
-        return logPath   ; 移动失败则退回原路径，至少保证 GV 能正常打开
-    }
-}
-
-; 登记要清理的临时 log；等 GaussView 进程全部退出后删除。
+; 登记要清理的 log（位于 .out 同目录）；等 GaussView 进程全部退出后删除。
+; 注意：log 必须在 GV 运行期间保留在原目录——GV 会按需重新读取它以播放振动动画、
+; 显示位移矢量、绘制 IRC 曲线，且 GV 的保存对话框默认目录就是该 log 所在目录。
 ScheduleLogCleanup(path)
 {
     global PENDING_LOGS, LOG_CLEANUP_TIMER
@@ -1463,12 +1439,12 @@ CheckGaussViewExit()
         if (A_TickCount - item.t < 5000) {
             keep.Push(item)
         } else {
-            SplitPath(item.path, , &dir)
             try {
-                if FileExist(item.path)
+                if FileExist(item.path) {
+                    try DllCall("SetFileAttributesW", "WStr", item.path, "UInt", 0x80)
                     FileDelete(item.path)
+                }
             }
-            try DirDelete(dir, false)   ; 只删空目录
         }
     }
     PENDING_LOGS := keep
