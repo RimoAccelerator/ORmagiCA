@@ -354,17 +354,27 @@ class SettingsGui {
 }
 ^+s::
 {
-    ; Store original window handle
-    originalHwnd := WinExist("A")
-    
-    ; Send original Ctrl+S to trigger save dialog
+    ; The active window may be a view window, the GV main frame, or a dialog such
+    ; as Vibrations. Resolve the view window (and its source .log/.gjf path) first.
+    activeHwnd := WinExist("A")
+    sourceView := ResolveGvSourceView(activeHwnd)
+    beforePaths := SnapshotGvViewPaths()
+
+    ; If a dialog such as Vibrations is active, activate its view window first;
+    ; GV ignores the save shortcut when the Vibrations dialog has focus.
+    if (IsObject(sourceView) && activeHwnd != sourceView.hwnd) {
+        try WinActivate("ahk_id " sourceView.hwnd)
+        Sleep(150)
+    }
+
+    ; Send original Ctrl+S to trigger the GaussView Save Structure dialog
     Send "^s"
     Sleep(200)
     
     ; Try to detect save dialog
-    dialogHwnd := ""
+    dialogHwnd := 0
     startTime := A_TickCount
-    while (A_TickCount - startTime < 1000)
+    while (A_TickCount - startTime < 2000)
     {
         if (hwnd := WinExist("Save Structure Files"))
         {
@@ -376,55 +386,29 @@ class SettingsGui {
     
     if (!dialogHwnd)
     {
-        MsgBox("Save dialog not detected.", "Error", "Icon!")
+        DebugLog("save: Save Structure Files dialog not detected")
         return
     }
 
-    ; Wait for dialog to close
+    ; Wait for the dialog (and any overwrite confirmation) to close
     WinWaitClose("ahk_id " dialogHwnd)
-    Sleep(500)  ; Increased delay to ensure window title is updated
-    
-    ; Activate the main window and get the new title
-    WinActivate("ahk_id " originalHwnd)
-    Sleep(500)  ; Give time for window to activate
-    
-    currentTitle := WinGetTitle("ahk_id " originalHwnd)
-    
-    ; Extract path from current title
-    currentPath := ""
-    openParenPos := InStr(currentTitle, "(")
-    closeParenPos := InStr(currentTitle, ")")
-    
-    if (openParenPos && closeParenPos && openParenPos < closeParenPos)
+    Sleep(300)
+
+    ; Saving structure either retitles the view window to the saved .gjf or opens
+    ; a new view window for it (e.g. when saving from a Vibrations dialog). Look
+    ; for a newly appeared .gjf across all GV view windows instead of assuming
+    ; the active window title became the saved path.
+    savedInfo := WaitForSavedGjf(sourceView, beforePaths, 5000)
+    if !IsObject(savedInfo)
     {
-        fullPath := SubStr(currentTitle, openParenPos + 1, closeParenPos - openParenPos - 1)
-        fullPath := Trim(fullPath)
-        currentPath := StrReplace(fullPath, "/", "\")
-    }
-    
-    ; Process the path and create saved path
-    savedPath := ""
-    if (currentPath)
-    {
-        ; Convert gif to gjf
-        savedPath := RegExReplace(currentPath, "\.gif$", ".gjf")
-        savedPath := RegExReplace(savedPath, "\.gi[f]$", ".gjf")
-    }
-    
-    if (!savedPath)
-    {
-        MsgBox("Unable to get saved file path.`nFull title: " currentTitle, "Error", "Icon!")
+        ; User cancelled, or no .gjf was produced: nothing to convert
+        DebugLog("save: no new .gjf view detected (cancelled or timeout)")
         return
     }
-    
-    ; Wait for file to exist
-    startTime := A_TickCount
-    while (!FileExist(savedPath) && A_TickCount - startTime < 1000)
-        Sleep(100)
-        
-    if (!FileExist(savedPath))
+    savedPath := savedInfo.path
+    if !FileExist(savedPath)
     {
-        MsgBox("File not successfully saved: " savedPath, "Error", "Icon!")
+        DebugLog("save: saved file missing: " . savedPath)
         return
     }
 
@@ -438,16 +422,20 @@ class SettingsGui {
         ; Parse Gaussian file content and create ORCA input
         gjfData := ParseGaussianFile(fileContent)
         maxcore := Floor(gjfData["mem"] / gjfData["nprocs"])
-        inpFile := RegExReplace(savedPath, "\.gjf$", ".inp")
+        inpFile := RegExReplace(savedPath, "i)\.(gjf|gif)$", ".inp")
+        if (inpFile = savedPath)
+            inpFile := savedPath . ".inp"
         
         if (CreateOrcaInput(inpFile, gjfData, maxcore))
         {
-            try FileDelete(savedPath)
+            if (StrLower(savedPath) != StrLower(inpFile))
+                try FileDelete(savedPath)
+            RestoreGvAfterSave(sourceView, savedInfo)
         }
     }
     catch as e
     {
-        MsgBox("Error processing file: " e.Message "`nFile path: " savedPath, "Error", "Icon!")
+        DebugLog("save: Error processing file: " . e.Message . " | " . savedPath)
     }
 }
 #HotIf
@@ -684,14 +672,12 @@ CreateOrcaInput(filePath, gjfData, maxcore)
 
     try
     {
-        if (FileExist(filePath))
-            FileDelete(filePath)
-        FileAppend(content, filePath)
+        WriteTextFile(filePath, content)
         return true
     }
     catch as e
     {
-        MsgBox("Cannot create ORCA input file: " . e.Message, "Error", "Icon!")
+        DebugLog("CreateOrcaInput failed: " . e.Message . " | " . filePath)
         return false
     }
 }
@@ -1384,19 +1370,197 @@ CreateGaussianInput(filePath, nprocs, maxcore, keywords, charge, multiplicity, c
         if (!DirExist(fileDir))
             DirCreate(fileDir)
         
-        ; Delete file if it exists
-        if (FileExist(filePath))
-            FileDelete(filePath)
-            
-        ; Write new file
-        FileAppend(content, filePath)
+        WriteTextFile(filePath, content)
         return true
     }
     catch as e
     {
-        MsgBox("Cannot create file: " . filePath . "`nError: " . e.Message, "Error", "Icon!")
+        DebugLog("CreateGaussianInput failed: " . e.Message . " | " . filePath)
         return false
     }
+}
+
+; ---------------------------------------------------------------------
+; GaussView save / window helpers
+; ---------------------------------------------------------------------
+DebugLog(message)
+{
+    try FileAppend(FormatTime(, "yyyy-MM-dd HH:mm:ss") . " " . message . "`n", A_Temp . "\ORmagiCA_dbg.txt")
+}
+
+; Replace/create a text file and make sure its modified time is updated.
+; If the target is held open by an editor/other process (only shared-delete),
+; fall back to writing a temp file and MoveFileEx-replacing the target.
+WriteTextFile(path, content)
+{
+    SplitPath(path, , &dir)
+    if (dir != "" && !DirExist(dir))
+        DirCreate(dir)
+    if FileExist(path)
+        try DllCall("SetFileAttributesW", "WStr", path, "UInt", 0x80)
+    wrote := false
+    try {
+        f := FileOpen(path, "w", "UTF-8-RAW")
+        f.Write(content)
+        f.Close()
+        wrote := true
+    } catch {
+        tmp := path . ".ORmagiCA_tmp_" . DllCall("GetCurrentProcessId") . "_" . A_TickCount
+        if FileExist(tmp)
+            FileDelete(tmp)
+        FileAppend(content, tmp, "UTF-8-RAW")
+        ok := DllCall("MoveFileExW", "WStr", tmp, "WStr", path, "UInt", 1|8)
+        if (!ok) {
+            err := A_LastError
+            try FileDelete(tmp)
+            throw Error("cannot replace existing file (error " . err . ")")
+        }
+        wrote := true
+    }
+    if !wrote || !FileExist(path)
+        throw Error("File was not created")
+    try FileSetTime(A_Now, path, "M")
+    try FileSetTime(A_Now, path, "C")
+}
+
+; Extract the file path in parentheses from a GV view title:
+; "G1:M28:V1 - name.log (C:/dir/name.log)" -> "C:\dir\name.log"
+ExtractGvTitlePath(title)
+{
+    t := RTrim(title)
+    if (t = "" || SubStr(t, -1) != ")")
+        return ""
+    sep := InStr(t, " - ")
+    if (!sep)
+        return ""
+    openPos := InStr(t, " (", , sep + 3)
+    if (!openPos)
+        return ""
+    full := StrReplace(Trim(SubStr(t, openPos + 2, StrLen(t) - openPos - 2)), "/", "\")
+    if !RegExMatch(full, "i)^([a-z]:\\|\\\\)")
+        return ""
+    return full
+}
+
+GetGvViewInfo(hwnd)
+{
+    try t := WinGetTitle("ahk_id " hwnd)
+    catch
+        return ""
+    p := ExtractGvTitlePath(t)
+    if (p = "")
+        return ""
+    return {hwnd: hwnd, title: t, path: p}
+}
+
+GetGvWindows()
+{
+    DetectHiddenWindows(true)
+    wins := WinGetList("ahk_exe gview.exe")
+    DetectHiddenWindows(false)
+    return wins
+}
+
+SnapshotGvViewPaths()
+{
+    m := Map()
+    for h in GetGvWindows() {
+        info := GetGvViewInfo(h)
+        if IsObject(info)
+            m[StrLower(info.path)] := h
+    }
+    return m
+}
+
+; Find the view window associated with the active GV window. The active window
+; can be the view itself, or a dialog such as Vibrations (its title shares the
+; "G1:M28:V1" prefix with the view window).
+ResolveGvSourceView(activeHwnd)
+{
+    if (info := GetGvViewInfo(activeHwnd))
+        return info
+    activeTitle := ""
+    try activeTitle := WinGetTitle("ahk_id " activeHwnd)
+    prefix := RegExReplace(activeTitle, "\s+-\s+.*$")
+    fallback := ""
+    for h in GetGvWindows() {
+        info := GetGvViewInfo(h)
+        if !IsObject(info)
+            continue
+        if (prefix != "" && activeTitle != prefix && InStr(info.title, prefix . " - "))
+            return info
+        if (fallback = "" && RegExMatch(info.path, "i)_fake\.log$"))
+            fallback := info
+    }
+    return fallback
+}
+
+IsGvWindowAlive(hwnd)
+{
+    return hwnd ? DllCall("IsWindow", "Ptr", hwnd) : false
+}
+
+CloseGvWindow(hwnd)
+{
+    if (hwnd)
+        try DllCall("PostMessageW", "Ptr", hwnd, "UInt", 0x0010, "Ptr", 0, "Ptr", 0)
+}
+
+; Wait for the .gjf file produced by the Save Structure dialog to show up in a
+; GV view window title. GV may retitle the source window or create a new one.
+WaitForSavedGjf(sourceInfo, beforePaths, timeout)
+{
+    srcPath := IsObject(sourceInfo) ? sourceInfo.path : ""
+    srcDir := ""
+    if (srcPath != "")
+        SplitPath(srcPath, , &srcDir)
+    deadline := A_TickCount + timeout
+    loop {
+        candidates := []
+        for h in GetGvWindows() {
+            info := GetGvViewInfo(h)
+            if !IsObject(info)
+                continue
+            p := info.path
+            if (srcPath != "" && StrLower(p) = StrLower(srcPath))
+                continue
+            if !RegExMatch(p, "i)\.(gjf|gif)$")
+                continue
+            if !FileExist(p)
+                continue
+            if beforePaths.Has(StrLower(p))
+                continue
+            candidates.Push(info)
+        }
+        if (candidates.Length > 0) {
+            if (srcDir != "") {
+                for info in candidates {
+                    SplitPath(info.path, , &pdir)
+                    if (StrLower(pdir) = StrLower(srcDir))
+                        return info
+                }
+            }
+            return candidates[1]
+        }
+        if (A_TickCount >= deadline)
+            break
+        Sleep(150)
+    }
+    return ""
+}
+
+; After converting the saved .gjf to .inp and deleting the .gjf:
+; - Normally GV has already replaced the current view with the saved .gjf view;
+;   leave that view as-is (users expect this GV behaviour).
+; - Only if GV opened an extra separate window for the saved .gjf while the
+;   original view still exists (e.g. saving from a Vibrations dialog), close
+;   that extra .gjf window and keep the original view untouched.
+RestoreGvAfterSave(sourceInfo, savedInfo)
+{
+    if !IsObject(sourceInfo) || !IsObject(savedInfo)
+        return
+    if (savedInfo.hwnd != sourceInfo.hwnd && IsGvWindowAlive(sourceInfo.hwnd))
+        CloseGvWindow(savedInfo.hwnd)
 }
 
 ; Function: Open file with GaussView
@@ -1417,15 +1581,41 @@ OpenWithGaussView(filePath)
 ; 登记要清理的 log（位于 .out 同目录）；该文件在 GaussView 中的窗口关闭后即删除。
 ; 注意：log 必须在窗口存在期间保留（GV 会按需重新读取它以播放振动动画、显示位移矢量、
 ; 绘制 IRC 曲线，且 GV 的保存对话框默认目录就是该 log 所在目录）。
+DeletePendingLog(path) {
+    try {
+        if FileExist(path) {
+            try DllCall("SetFileAttributesW", "WStr", path, "UInt", 0x80)
+            FileDelete(path)
+        }
+    }
+}
+
 ScheduleLogCleanup(path)
 {
     global PENDING_LOGS, LOG_CLEANUP_TIMER
     SplitPath(path, &name)
-    PENDING_LOGS.Push({path: path, name: name, seen: false, t: A_TickCount})
+    ; hwnd=0: corresponding GV view window not located yet. Once found, track by HWND
+    ; because saving a structure makes GV retitle the window to the saved .gjf name.
+    PENDING_LOGS.Push({path: path, name: name, hwnd: 0, seen: false, t: A_TickCount})
     if !LOG_CLEANUP_TIMER {
         LOG_CLEANUP_TIMER := true
         SetTimer(CheckGaussViewExit, 500)
     }
+}
+
+FindTitleForLog(titles, item)
+{
+    target := StrLower(item.path)
+    for t in titles {
+        if (t.path != "" && StrLower(t.path) = target)
+            return t.hwnd
+    }
+    ; fallback: match the log filename in a title (e.g. before path extraction settles)
+    for t in titles {
+        if InStr(t.title, item.name)
+            return t.hwnd
+    }
+    return 0
 }
 
 CheckGaussViewExit()
@@ -1436,47 +1626,62 @@ CheckGaussViewExit()
         LOG_CLEANUP_TIMER := false
         return
     }
-    ; 收集所有 GaussView 窗口标题（含隐藏/最小化窗口，避免误判窗口已关闭）
-    titles := []
+    ; Collect all GaussView windows (incl. hidden/minimized)
     DetectHiddenWindows(true)
-    for h in WinGetList("ahk_exe gview.exe") {
+    gvWindows := WinGetList("ahk_exe gview.exe")
+    titles := []
+    for h in gvWindows {
         t := WinGetTitle(h)
-        if (t != "")
-            titles.Push(t)
+        if (t != "") {
+            p := ExtractGvTitlePath(t)
+            titles.Push({hwnd: h, title: t, path: p})
+        }
     }
-    DetectHiddenWindows(false)
     gvAlive := ProcessExist("gview.exe")
     now := A_TickCount
     keep := []
     For item in PENDING_LOGS {
-        ; GV 文件窗口标题形如: G1:M18:V1 - <name> (C:/.../<name>)
-        found := false
-        For t in titles {
-            if InStr(t, " - " . item.name . " (") {
-                found := true
-                break
+        ; Window already located: decide by HWND only (title changes after saving)
+        if (item.hwnd != 0) {
+            alive := false
+            for h in gvWindows {
+                if (h = item.hwnd) {
+                    alive := true
+                    break
+                }
             }
+            if alive {
+                keep.Push(item)
+            } else {
+                ; HWND gone: maybe GV reopened/recreated the view window; match again
+                found := FindTitleForLog(titles, item)
+                if (found != 0) {
+                    item.hwnd := found
+                    keep.Push(item)
+                } else {
+                    DeletePendingLog(item.path)
+                }
+            }
+            continue
         }
-        if found {
+        ; First locate: title looks like "G1:M18:V1 - <name> (C:/.../<name>)"
+        found := FindTitleForLog(titles, item)
+        if (found != 0) {
+            item.hwnd := found
             item.seen := true
             keep.Push(item)
             continue
         }
         if !item.seen {
-            ; 窗口还没出现：给 GV 启动留宽限期；GV 已关闭或长时间未出现则清理
+            ; window not seen yet: grace period; delete if GV gone or timeout
             if (now - item.t < 5000 || (gvAlive && now - item.t < 60000)) {
                 keep.Push(item)
                 continue
             }
         }
-        ; 窗口曾出现且现在消失（用户关闭了该文件的窗口），或 GV 退出/超时 => 删除 log
-        try {
-            if FileExist(item.path) {
-                try DllCall("SetFileAttributesW", "WStr", item.path, "UInt", 0x80)
-                FileDelete(item.path)
-            }
-        }
+        DeletePendingLog(item.path)
     }
+    DetectHiddenWindows(false)
     PENDING_LOGS := keep
     if (PENDING_LOGS.Length = 0) {
         SetTimer(CheckGaussViewExit, 0)

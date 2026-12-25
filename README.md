@@ -71,7 +71,7 @@ ORmagiCA will recognize charge, spin multiplicity, `nprocs`, `memory` (converted
 
 ### 3. Saving ORCA input files
 
-Only when GaussView is the active window will ORmagiCA remap **Ctrl+Shift+S** to save the current molecule as an ORCA `.inp` file. After pressing the shortcut and selecting a `.gjf` file name, GaussView saves the `.gjf` file, and ORmagiCA immediately converts it into a same-named `.inp` file, deleting the intermediate `.gjf`.
+Only when GaussView is the active window will ORmagiCA remap **Ctrl+Shift+S** to save the current molecule as an ORCA `.inp` file. After pressing the shortcut and selecting a `.gjf` file name, GaussView saves the `.gjf` file, and ORmagiCA immediately converts it into a same-named `.inp` file, deleting the intermediate `.gjf`. If a same-named `.inp` already exists (even if it is open in another program that allows shared access), it is overwritten and its modified time is refreshed. The resulting `.gjf` view produced by GaussView is left as-is. If a Vibrations dialog is active, the shortcut activates its view window first and leaves that dialog intact.
 
 This conversion is essentially the reverse of the process in Section (2): charge, spin multiplicity, `nprocs`, `maxcore`, and keyword formatting are all handled automatically.
 
@@ -165,7 +165,7 @@ ORmagiCA需要调用GaussView的可执行文件，以及一个用于转换ORCA�
 
 ### 3. 保存ORCA输入文件
 
-当且仅当正在打开的窗口是GaussView时，ORmagiCA会重载组合键**Ctrl+Shift+S**，用于将当前分子保存成ORCA输入文件（`.inp`）。按下这一组合键，选择文件名（以`.gjf`结尾）后，GaussView保存`.gjf`文件，ORmagiCA随即介入，将其转化为同名`.inp`文件，并删除中间体`.gjf`文件。这一转化相当于（2）中读取过程的逆过程：电荷、自旋多重度、`nprocs`、`maxcore`、关键字写法等都会自动转换。
+当且仅当正在打开的窗口是GaussView时，ORmagiCA会重载组合键**Ctrl+Shift+S**，用于将当前分子保存成ORCA输入文件（`.inp`）。按下这一组合键，选择文件名（以`.gjf`结尾）后，GaussView保存`.gjf`文件，ORmagiCA随即介入，将其转化为同名`.inp`文件，并删除中间体`.gjf`文件。若同名`.inp`已存在（即使正被其他允许共享访问的程序打开），也会覆盖原文件并刷新其修改时间。保存后GaussView形成的`.gjf`视图保持原样。若当前活动窗口是 Vibrations 对话框，快捷键会先激活其视图窗口再保存，并保留该对话框。这一转化相当于（2）中读取过程的逆过程：电荷、自旋多重度、`nprocs`、`maxcore`、关键字写法等都会自动转换。
 
 ---
 
