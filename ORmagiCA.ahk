@@ -352,7 +352,10 @@ class SettingsGui {
         SETTINGS_GUI := SettingsGui()
     SETTINGS_GUI.Show()
 }
-^+s::
+^+g::SaveGvStructure()
+^+s::SaveGvStructure()
+
+SaveGvStructure()
 {
     ; The active window may be a view window, the GV main frame, or a dialog such
     ; as Vibrations. Resolve the view window (and its source .log/.gjf path) first.
@@ -394,15 +397,12 @@ class SettingsGui {
     WinWaitClose("ahk_id " dialogHwnd)
     Sleep(300)
 
-    ; Saving structure either retitles the view window to the saved .gjf or opens
-    ; a new view window for it (e.g. when saving from a Vibrations dialog). Look
-    ; for a newly appeared .gjf across all GV view windows instead of assuming
-    ; the active window title became the saved path.
+    ; A same-name save can leave both the window and its title unchanged.
     savedInfo := WaitForSavedGjf(sourceView, beforePaths, 5000)
     if !IsObject(savedInfo)
     {
         ; User cancelled, or no .gjf was produced: nothing to convert
-        DebugLog("save: no new .gjf view detected (cancelled or timeout)")
+        DebugLog("save: no new or updated .gjf detected (cancelled or timeout)")
         return
     }
     savedPath := savedInfo.path
@@ -1461,13 +1461,24 @@ GetGvWindows()
     return wins
 }
 
+; Keep the full Windows FILETIME. FileGetTime rounds to whole seconds,
+; which misses rapid overwrites of a file with the same byte count.
+GjfFileStamp(path)
+{
+    data := Buffer(36)
+    if !DllCall("GetFileAttributesExW", "WStr", path, "Int", 0, "Ptr", data)
+        return ""
+    return NumGet(data, 20, "Int64") . "/" . NumGet(data, 28, "Int64")
+}
+
 SnapshotGvViewPaths()
 {
     m := Map()
+    m.CaseSense := false
     for h in GetGvWindows() {
         info := GetGvViewInfo(h)
-        if IsObject(info)
-            m[StrLower(info.path)] := h
+        if IsObject(info) && RegExMatch(info.path, "i)\.(gjf|gif)$")
+            m[info.path] := GjfFileStamp(info.path)
     }
     return m
 }
@@ -1522,14 +1533,13 @@ WaitForSavedGjf(sourceInfo, beforePaths, timeout)
             if !IsObject(info)
                 continue
             p := info.path
-            if (srcPath != "" && StrLower(p) = StrLower(srcPath))
-                continue
             if !RegExMatch(p, "i)\.(gjf|gif)$")
                 continue
-            if !FileExist(p)
+            stamp := GjfFileStamp(p)
+            if (stamp = "" || stamp = beforePaths.Get(p, ""))
                 continue
-            if beforePaths.Has(StrLower(p))
-                continue
+            if IsObject(sourceInfo) && h = sourceInfo.hwnd
+                return info
             candidates.Push(info)
         }
         if (candidates.Length > 0) {
